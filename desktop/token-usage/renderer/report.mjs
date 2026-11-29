@@ -98,14 +98,37 @@ export function colorMap(rows) {
   return map;
 }
 
-function donut(host, rows, colors, { display = (name) => name, empty, clickable } = {}) {
+// 环形图扇区视图：占比低于阈值的小项合并为一条「其他（N 项）」（语义对齐
+// Agent2API 上游的 DONUT_THRESHOLDS/DEFAULT_DONUT_SETTINGS，默认 1%）；
+// 右侧图例仍渲染全量条目，总量与各项占比不受聚合影响。
+export function donutSlices(rows, threshold = 0.01) {
+  const list = (Array.isArray(rows) ? rows : []).filter((r) => r.tokens > 0);
+  const total = list.reduce((sum, r) => sum + r.tokens, 0);
+  if (!list.length || !total) return { slices: [], total: 0 };
+  const slices = list
+    .filter((r) => r.tokens / total >= threshold)
+    .map((r) => ({ name: r.name, tokens: r.tokens, share: r.tokens / total }));
+  const small = list.filter((r) => r.tokens / total < threshold);
+  if (small.length) {
+    const tokens = small.reduce((sum, r) => sum + r.tokens, 0);
+    slices.push({
+      name: `其他（${small.length} 项）`,
+      tokens,
+      share: tokens / total,
+      other: true,
+    });
+  }
+  return { slices, total };
+}
+
+function donut(host, rows, colors, { display = (name) => name, empty, clickable, threshold = 0.01 } = {}) {
   host.replaceChildren();
-  const slices = (rows || []).filter((r) => r.tokens > 0);
-  if (!slices.length) {
+  const legendRows = (rows || []).filter((r) => r.tokens > 0);
+  const { slices, total } = donutSlices(rows, threshold);
+  if (!legendRows.length) {
     host.append(element("p", empty, "empty"));
     return;
   }
-  const total = slices.reduce((sum, r) => sum + r.tokens, 0);
   const { size, inner, outer } = DONUT;
   const cx = size / 2;
   const cy = size / 2;
@@ -115,19 +138,36 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable 
     viewBox: `0 0 ${size} ${size}`,
     class: "donut-chart",
     role: "img",
-    "aria-label": `${display(slices[0].name)} 等 ${slices.length} 项的用量环形图，共 ${exact(total)} Token`,
+    "aria-label": `${display(legendRows[0].name)} 等 ${legendRows.length} 项的用量环形图，共 ${exact(total)} Token`,
   });
   let angle = 0;
   const legend = element("div", undefined, "donut-legend");
-  for (const row of slices) {
+  for (const row of legendRows) {
     const share = row.tokens / total;
-    const sweep = share * 360;
+    const item = element(
+      "button",
+      undefined,
+      "donut-item" + (clickable ? " clickable" : ""),
+    );
+    item.type = "button";
+    const dot = element("i");
+    dot.style.backgroundColor = colors.get(row.name) || GRAY;
+    const name = element("span", display(row.name), "donut-name");
+    name.title = display(row.name);
+    const tokens = element("b", format(row.tokens));
+    tokens.title = `${exact(row.tokens)} Token`;
+    item.append(dot, name, tokens, element("small", percent(share)));
+    if (clickable) item.onclick = () => clickable(row.name);
+    legend.append(item);
+  }
+  for (const slice of slices) {
+    const sweep = slice.share * 360;
     // 间隙从两端各让出半个，但不超过本段自身的四分之一：占比极小的段不至于被吃没。
     const gap = slices.length > 1 ? Math.min(DONUT.padAngle / 2, sweep / 4) : 0;
     const start = angle + gap;
     const end = angle + sweep - gap;
     angle += sweep;
-    const fill = colors.get(row.name) || GRAY;
+    const fill = slice.other ? GRAY : (colors.get(slice.name) || GRAY);
     const path = svg("path", {
       d: donutSlicePath(cx, cy, outerR, innerR, start, end),
       fill,
@@ -137,11 +177,11 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable 
       svg(
         "title",
         {},
-        `${display(row.name)} · ${exact(row.tokens)} Token（${percent(share)}）`,
+        `${display(slice.name)} · ${exact(slice.tokens)} Token（${percent(slice.share)}）`,
       ),
     );
     chart.append(path);
-    if (share >= LABEL_MIN) {
+    if (slice.share >= LABEL_MIN) {
       const mid = ((start + end) / 2 - 90) * (Math.PI / 180);
       const r = (outerR + innerR) / 2;
       chart.append(
@@ -153,25 +193,10 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable 
             "text-anchor": "middle",
             class: "donut-percent",
           },
-          `${Math.round(share * 100)}%`,
+          `${Math.round(slice.share * 100)}%`,
         ),
       );
     }
-    const item = element(
-      "button",
-      undefined,
-      "donut-item" + (clickable ? " clickable" : ""),
-    );
-    item.type = "button";
-    const dot = element("i");
-    dot.style.backgroundColor = fill;
-    const name = element("span", display(row.name), "donut-name");
-    name.title = display(row.name);
-    const tokens = element("b", format(row.tokens));
-    tokens.title = `${exact(row.tokens)} Token`;
-    item.append(dot, name, tokens, element("small", percent(share)));
-    if (clickable) item.onclick = () => clickable(row.name);
-    legend.append(item);
   }
   chart.append(
     svg("text", { x: cx, y: cy - 4, "text-anchor": "middle", class: "donut-total" }, format(total)),
