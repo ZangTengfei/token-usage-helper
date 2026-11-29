@@ -54,6 +54,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokscale-core",
+ "zstd",
 ]
 
 [[package]]

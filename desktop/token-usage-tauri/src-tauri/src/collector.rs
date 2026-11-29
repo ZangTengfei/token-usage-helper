@@ -1,4 +1,4 @@
-use crate::model::{self, Snapshot, CLIENTS};
+use crate::model::{self, Row, Snapshot, CLIENTS};
 use crate::source_catalog::LOCAL_CLIENTS;
 use serde_json::{json, Value};
 use std::{
@@ -18,6 +18,9 @@ const TOKSCALE_CONFIG_IN_HOME: &str = if cfg!(windows) {
 } else {
     ".config/tokscale"
 };
+
+const CODEX_MAX_DECODED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const GROUP_TIMEOUT_SECS: u64 = 180;
 
 pub fn detect(home: &Path) -> Value {
     let tokscale_config = if tokscale_core::paths::home_dir().as_deref() == Some(home) {
@@ -139,6 +142,103 @@ pub fn detect(home: &Path) -> Value {
     result
 }
 
+struct Batch {
+    clients: Vec<String>,
+    home: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+}
+
+fn mirror_regular_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(src) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ft.is_dir() {
+            mirror_regular_tree(&entry.path(), &target)?;
+        } else if ft.is_file() {
+            std::fs::create_dir_all(dst)?;
+            if std::fs::hard_link(entry.path(), &target).is_err() {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_tokscale_batch(
+    executable: &Path,
+    output: &Path,
+    batch: &Batch,
+) -> Result<Vec<Row>, String> {
+    let native_clients = batch
+        .clients
+        .iter()
+        .map(|client| match client.as_str() {
+            "antigravity" => "antigravity,antigravity-cli,antigravity-extension",
+            id => id,
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args([
+            "graph",
+            "--client",
+            &native_clients,
+            "--since",
+            &model::first(),
+            "--until",
+            &model::today().to_string(),
+            "--no-spinner",
+            "--offline",
+            "--output",
+        ])
+        .arg(output)
+        .env("TZ", "Asia/Shanghai")
+        .env(
+            "TOKSCALE_CODEX_MAX_DECODED_BYTES",
+            CODEX_MAX_DECODED_BYTES.to_string(),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW for background scans.
+    if let Some(codex_home) = &batch.codex_home {
+        command.env("CODEX_HOME", codex_home);
+    }
+    if let Some(home) = &batch.home {
+        command.arg("--home").arg(home);
+    }
+    let status = tokio::time::timeout(Duration::from_secs(GROUP_TIMEOUT_SECS), command.status())
+        .await
+        .map_err(|_| "采集超时，请稍后重试。")?
+        .map_err(|_| "无法运行内置采集器。")?;
+    if !status.success() {
+        return Err("采集器未能完成读取，已保留原统计。".into());
+    }
+    let data = std::fs::read(output).map_err(|_| "无法读取采集结果。")?;
+    let snapshot =
+        model::normalize_graph(serde_json::from_slice(&data).map_err(|_| "采集结果格式无效。")?)?;
+    if snapshot
+        .rows
+        .iter()
+        .any(|r| !batch.clients.contains(&r.client))
+    {
+        return Err("采集器返回了未开启来源的数据。".into());
+    }
+    Ok(snapshot.rows)
+}
+
 pub async fn collect(
     executable: &Path,
     clients: &[String],
@@ -161,23 +261,92 @@ pub async fn collect(
         })
         .cloned()
         .collect();
-    let mut groups = Vec::new();
-    if !regular.is_empty() {
-        groups.push((regular, home.map(Path::to_path_buf)));
-    }
-    if clients.iter().any(|c| c == "workbuddy") {
-        let source = home
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .map(PathBuf::from)
-            })
-            .ok_or("无法定位 WorkBuddy 调用记录。")?;
-        let staged = dir.path().join("workbuddy-home");
-        if crate::workbuddy::stage(&source, &staged)? > 0 {
-            groups.push((vec!["workbuddy".to_string()], Some(staged)));
+
+    let user_home = || {
+        home.map(Path::to_path_buf).or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+        })
+    };
+
+    // Split independent heavy sources so each tokscale run flushes its own
+    // source-message-cache-v2 shards instead of rolling back all progress on timeout,
+    // while keeping cross-client dedup pairs (codex+openclaw, claude+opencode) together.
+    let mut batches: Vec<Batch> = Vec::new();
+    let codex_pair: Vec<String> = regular
+        .iter()
+        .filter(|c| matches!(c.as_str(), "codex" | "openclaw"))
+        .cloned()
+        .collect();
+    if !codex_pair.is_empty() {
+        let cutoff = model::today() - chrono::Duration::days(92);
+        if let Some(fixture_home) = home {
+            let staged_home = dir.path().join("codex-home");
+            crate::codex::stage(&fixture_home.join(".codex"), &staged_home, cutoff)?;
+            if codex_pair.iter().any(|c| c == "openclaw") {
+                for name in [".openclaw", ".clawdbot", ".moltbot", ".moldbot"] {
+                    mirror_regular_tree(&fixture_home.join(name), &staged_home.join(name))
+                        .map_err(|_| "无法读取 OpenClaw 会话目录。")?;
+                }
+            }
+            batches.push(Batch {
+                clients: codex_pair,
+                home: Some(staged_home),
+                codex_home: None,
+            });
+        } else {
+            let source_home = user_home().ok_or("无法定位 Codex 调用记录。")?;
+            let codex_root = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| source_home.join(".codex"));
+            let stage_home =
+                tokscale_core::paths::get_config_dir().join("aiclub-codex-stage-tauri");
+            crate::codex::stage(&codex_root, &stage_home, cutoff)?;
+            batches.push(Batch {
+                clients: codex_pair,
+                home: None,
+                codex_home: Some(stage_home.join(".codex")),
+            });
         }
     }
+
+    let claude_pair: Vec<String> = regular
+        .iter()
+        .filter(|c| matches!(c.as_str(), "claude" | "opencode"))
+        .cloned()
+        .collect();
+    if !claude_pair.is_empty() {
+        batches.push(Batch {
+            clients: claude_pair,
+            home: home.map(Path::to_path_buf),
+            codex_home: None,
+        });
+    }
+
+    let others: Vec<String> = regular
+        .iter()
+        .filter(|c| !matches!(c.as_str(), "codex" | "openclaw" | "claude" | "opencode"))
+        .cloned()
+        .collect();
+    if !others.is_empty() {
+        batches.push(Batch {
+            clients: others,
+            home: home.map(Path::to_path_buf),
+            codex_home: None,
+        });
+    }
+
+    if clients.iter().any(|c| c == "workbuddy") {
+        let source = user_home().ok_or("无法定位 WorkBuddy 调用记录。")?;
+        let staged = dir.path().join("workbuddy-home");
+        if crate::workbuddy::stage(&source, &staged)? > 0 {
+            batches.push(Batch {
+                clients: vec!["workbuddy".to_string()],
+                home: Some(staged),
+                codex_home: None,
+            });
+        }
+    }
+
     let local = clients
         .iter()
         .filter(|c| LOCAL_CLIENTS.contains(&c.as_str()))
@@ -186,65 +355,43 @@ pub async fn collect(
     let mut rows = if local.is_empty() {
         vec![]
     } else {
-        let source = home
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .map(PathBuf::from)
-            })
-            .ok_or("无法定位本地调用记录。")?;
+        let source = user_home().ok_or("无法定位本地调用记录。")?;
         crate::local_adapters::collect(&source, &local)?
     };
-    for (group, group_home) in groups {
-        let native_clients = group
-            .iter()
-            .map(|client| match client.as_str() {
-                "antigravity" => "antigravity,antigravity-cli,antigravity-extension",
-                id => id,
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut command = tokio::process::Command::new(executable);
-        command
-            .args([
-                "graph",
-                "--client",
-                &native_clients,
-                "--since",
-                &model::first(),
-                "--until",
-                &model::today().to_string(),
-                "--no-spinner",
-                "--offline",
-                "--output",
-            ])
-            .arg(&output)
-            .env("TZ", "Asia/Shanghai")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW for background scans.
-        if let Some(home) = group_home {
-            command.arg("--home").arg(home);
+
+    for batch in batches {
+        let _ = std::fs::remove_file(&output);
+        match run_tokscale_batch(executable, &output, &batch).await {
+            Ok(batch_rows) => rows.extend(batch_rows),
+            Err(err) if batch.clients.len() > 1 && batch.codex_home.is_none() => {
+                // Retry multi-source non-paired batches individually when a combined
+                // cold scan hits the timeout so finished sources persist their caches.
+                if batch
+                    .clients
+                    .iter()
+                    .all(|c| matches!(c.as_str(), "claude" | "opencode"))
+                    || batch
+                        .clients
+                        .iter()
+                        .all(|c| matches!(c.as_str(), "codex" | "openclaw"))
+                {
+                    return Err(err);
+                }
+                for client in &batch.clients {
+                    let _ = std::fs::remove_file(&output);
+                    let single = Batch {
+                        clients: vec![client.clone()],
+                        home: batch.home.clone(),
+                        codex_home: None,
+                    };
+                    rows.extend(run_tokscale_batch(executable, &output, &single).await?);
+                }
+            }
+            Err(err) => return Err(err),
         }
-        let status = tokio::time::timeout(Duration::from_secs(180), command.status())
-            .await
-            .map_err(|_| "采集超时，请稍后重试。")?
-            .map_err(|_| "无法运行内置采集器。")?;
-        if !status.success() {
-            return Err("采集器未能完成读取，已保留原统计。".into());
-        }
-        let data = std::fs::read(&output).map_err(|_| "无法读取采集结果。")?;
-        let snapshot = model::normalize_graph(
-            serde_json::from_slice(&data).map_err(|_| "采集结果格式无效。")?,
-        )?;
-        if snapshot.rows.iter().any(|r| !group.contains(&r.client)) {
-            return Err("采集器返回了未开启来源的数据。".into());
-        }
-        rows.extend(snapshot.rows);
     }
+
+    rows.sort_by(|a, b| (&a.date, &a.client, &a.model).cmp(&(&b.date, &b.client, &b.model)));
     let snapshot = Snapshot {
         version: 1,
         collector: if local.is_empty() {
@@ -406,6 +553,122 @@ mod native_tests {
             ))
             .unwrap();
         assert_eq!(mixed.rows, result.rows);
+    }
+    #[test]
+    fn codex_stage_prunes_expired_months_compacts_large_zstd_and_evicts_deleted_files() {
+        let home = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let today = model::today();
+        let expired = today - chrono::Duration::days(120);
+        let cutoff = today - chrono::Duration::days(92);
+        let stamp = format!("{today}T02:00:01Z");
+        let old_stamp = format!("{expired}T02:00:01Z");
+
+        // 1. Pre-window YYYY/MM/DD rollout must be skipped completely without reading/staging.
+        let expired_rel = format!(
+            ".codex/sessions/{}/{:02}/{:02}/rollout-{expired}T02-00-01-01900000-0000-7000-8000-000000000001.jsonl.zst",
+            expired.format("%Y"),
+            expired.format("%m"),
+            expired.format("%d"),
+        );
+        let expired_path = home.path().join(&expired_rel);
+        std::fs::create_dir_all(expired_path.parent().unwrap()).unwrap();
+        std::fs::write(&expired_path, b"NOT_VALID_ZSTD_MUST_BE_PRUNED_BY_DATE").unwrap();
+
+        // 2. Compressed .jsonl.zst rollout stripped of private tool output & cwd via sanitize_entry.
+        let active_dir = home.path().join(format!(
+            ".codex/sessions/{}/{:02}/{:02}",
+            today.format("%Y"),
+            today.format("%m"),
+            today.format("%d"),
+        ));
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let zst_path = active_dir.join(format!(
+            "rollout-{today}T02-00-01-01900000-0000-7000-8000-000000000002.jsonl.zst"
+        ));
+        let raw_lines = [
+            json!({"timestamp":stamp,"type":"session_meta","payload":{"id":"01900000-0000-7000-8000-000000000002","timestamp":stamp,"cwd":"/SECRET_PATH","model_provider":"openai"}}),
+            json!({"timestamp":stamp,"type":"event_msg","payload":{"type":"user_message","message":"SECRET_USER_PROMPT"}}),
+            json!({"timestamp":stamp,"type":"response_item","payload":{"type":"function_call_output","output":"HUGE_TOOL_DUMP"}}),
+            json!({"timestamp":stamp,"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5-codex","cwd":"/SECRET_PATH"}}),
+            json!({"timestamp":stamp,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"cached_input_tokens":50,"output_tokens":40,"reasoning_output_tokens":10},"last_token_usage":{"input_tokens":150,"cached_input_tokens":50,"output_tokens":40,"reasoning_output_tokens":10}}}}),
+            json!({"timestamp":old_stamp,"type":"event_msg","payload":{"type":"agent_message","message":"SECRET_REPLY"}}),
+        ]
+        .iter()
+        .map(|v| v.to_string() + "\n")
+        .collect::<String>();
+        let compressed = zstd::encode_all(raw_lines.as_bytes(), 1).unwrap();
+        std::fs::write(&zst_path, compressed).unwrap();
+
+        // Verify sanitize_entry strips all private text/paths while retaining token accounting.
+        for line in raw_lines.lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            if let Some(clean) = crate::codex::sanitize_entry(&v) {
+                let s = clean.to_string();
+                assert!(!s.contains("SECRET"));
+                assert!(!s.contains("HUGE_TOOL_DUMP"));
+            }
+        }
+
+        // Verify direct compact_file streaming on zstd with >16 MiB oversized line.
+        let compact_out = stage.path().join("direct-compact.jsonl");
+        let mut huge_stream = raw_lines.clone();
+        huge_stream.push_str(&format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"data\":\"{}\"}}}}\n",
+            "X".repeat(17 * 1024 * 1024)
+        ));
+        let huge_zst = stage.path().join("huge-input.jsonl.zst");
+        std::fs::write(
+            &huge_zst,
+            zstd::encode_all(huge_stream.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::codex::compact_file(&huge_zst, &compact_out).unwrap(),
+            4
+        );
+        let compacted_text = std::fs::read_to_string(&compact_out).unwrap();
+        assert!(!compacted_text.contains("SECRET"));
+        assert!(!compacted_text.contains("HUGE_TOOL_DUMP"));
+        assert!(!compacted_text.contains("XXXX"));
+        let _ = std::fs::remove_file(&huge_zst);
+        let _ = std::fs::remove_file(&compact_out);
+
+        assert_eq!(
+            crate::codex::stage(&home.path().join(".codex"), stage.path(), cutoff).unwrap(),
+            1
+        );
+        assert!(!stage
+            .path()
+            .join(expired_rel.trim_start_matches(".codex/"))
+            .exists());
+
+        let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/collector")
+            .join(EXECUTABLE);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let snap = runtime
+            .block_on(collect(&executable, &["codex".into()], Some(home.path())))
+            .unwrap();
+        assert_eq!(snap.rows.len(), 1);
+        assert_eq!(
+            (
+                snap.rows[0].client.as_str(),
+                snap.rows[0].model.as_str(),
+                snap.rows[0].input,
+                snap.rows[0].output,
+                snap.rows[0].cache_read,
+                snap.rows[0].reasoning,
+            ),
+            ("codex", "gpt-5-codex", 100, 30, 50, 10)
+        );
+
+        // Removing the source file must immediately evict the staged copy on rescan.
+        std::fs::remove_file(&zst_path).unwrap();
+        assert_eq!(
+            crate::codex::stage(&home.path().join(".codex"), stage.path(), cutoff).unwrap(),
+            0
+        );
     }
     #[test]
     fn pinned_native_collector_and_filters() {

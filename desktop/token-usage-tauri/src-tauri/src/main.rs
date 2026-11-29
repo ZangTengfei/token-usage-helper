@@ -2,6 +2,7 @@
     all(not(debug_assertions), target_os = "windows"),
     windows_subsystem = "windows"
 )]
+mod codex;
 mod collector;
 mod credentials;
 mod cursor_csv;

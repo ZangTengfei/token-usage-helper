@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // AI Club usage helper. Only aggregate statistics leave the computer.
 import {
+  open,
   readFile,
   writeFile,
   mkdir,
@@ -9,17 +10,29 @@ import {
   chmod,
   access,
   stat,
+  lstat,
+  link,
+  copyFile,
+  rename,
+  realpath,
   readdir,
 } from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { createReadStream, createWriteStream } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve, dirname, relative, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { spawn } from "node:child_process";
+import { createZstdDecompress } from "node:zlib";
 
 export const COLLECTOR = "tokscale@4.23.1";
+const CODEX_MAX_DECODED_BYTES = String(16 * 1024 * 1024 * 1024);
+const COMPACT_ZST_BYTES = 32 * 1024 * 1024;
+const COMPACT_JSONL_BYTES = 128 * 1024 * 1024;
+const MAX_CODEX_RECORD_BYTES = 16 * 1024 * 1024;
+const COMPACT_SUFFIX = ".aiclub-compact.jsonl";
+
 const configDir =
   process.env.CLUB_USAGE_CONFIG_DIR ||
   join(homedir(), ".config", "aiclub-usage");
@@ -34,6 +47,18 @@ const LOCAL_CLIENTS = ["zcode","teleagent","qoder","kiro"];
 // END GENERATED USAGE SOURCES
 const allowedClients = new Set(SUPPORTED_CLIENTS);
 const antigravityClients = ["antigravity", "antigravity-cli", "antigravity-extension"];
+function tokscaleConfigDir(home = homedir(), env = process.env) {
+  return (
+    env.TOKSCALE_CONFIG_DIR ||
+    join(
+      process.platform === "win32"
+        ? env.APPDATA || join(home, "AppData/Roaming")
+        : (process.platform === "linux" && env.XDG_CONFIG_HOME) ||
+            join(home, ".config"),
+      "tokscale",
+    )
+  );
+}
 function editorRoots(home) {
   return [
     join(home, "Library/Application Support/Code/User/globalStorage"),
@@ -44,12 +69,7 @@ function editorRoots(home) {
 }
 // Directory hints only: presence does not prove that any logs are parseable.
 export async function detectSources(home = homedir(), env = process.env) {
-  const tokscaleConfig = env.TOKSCALE_CONFIG_DIR || join(
-    process.platform === "win32"
-      ? env.APPDATA || join(home, "AppData/Roaming")
-      : process.platform === "linux" && env.XDG_CONFIG_HOME || join(home, ".config"),
-    "tokscale",
-  );
+  const tokscaleConfig = tokscaleConfigDir(home, env);
   const roots = {
     claude: ["projects", "transcripts"].map((p) =>
       join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), p),
@@ -130,6 +150,11 @@ export function dateWindow(now = new Date()) {
   const first = new Date(`${until}T00:00:00Z`);
   first.setUTCDate(first.getUTCDate() - 89);
   return { since: first.toISOString().slice(0, 10), until };
+}
+function shiftISODate(date, deltaDays) {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + deltaDays);
+  return d.toISOString().slice(0, 10);
 }
 export function normalizeGraph(graph, now = new Date()) {
   if (graph?.meta?.version !== "4.23.1" || !Array.isArray(graph.contributions))
@@ -392,6 +417,475 @@ export async function stageWorkBuddy(home, target) {
   }
   return records;
 }
+
+const pickDefined = (value, keys) =>
+  Object.fromEntries(
+    keys
+      .filter((k) => value?.[k] !== undefined && value?.[k] !== null)
+      .map((k) => [k, value[k]]),
+  );
+
+export function sanitizeCodexEntry(row) {
+  if (!row || typeof row.type !== "string") return null;
+  const clean = { type: row.type };
+  if (row.timestamp !== undefined && row.timestamp !== null)
+    clean.timestamp = row.timestamp;
+  const p = row.payload;
+  switch (row.type) {
+    case "session_meta":
+      if (!p || typeof p !== "object") return null;
+      clean.payload = pickDefined(p, [
+        "id",
+        "timestamp",
+        "forked_from_id",
+        "originator",
+        "model",
+        "model_name",
+        "model_info",
+        "source",
+        "thread_source",
+        "model_provider",
+      ]);
+      return clean;
+    case "turn_context":
+      if (!p || typeof p !== "object") return null;
+      clean.payload = pickDefined(p, [
+        "turn_id",
+        "model",
+        "model_name",
+        "model_info",
+        "service_tier",
+      ]);
+      return clean;
+    case "token_usage_record":
+      if (!p || typeof p !== "object") return null;
+      clean.payload = pickDefined(p, [
+        "usage",
+        "response_id",
+        "thread_id",
+        "turn_id",
+        "service_tier",
+        "model",
+        "model_name",
+        "model_info",
+      ]);
+      return clean;
+    case "compacted":
+      clean.payload = {};
+      return clean;
+    case "event_msg": {
+      if (!p || typeof p !== "object" || typeof p.type !== "string")
+        return null;
+      if (p.type === "token_count") {
+        const out = pickDefined(p, [
+          "type",
+          "service_tier",
+          "model",
+          "model_name",
+          "model_info",
+          "turn_id",
+        ]);
+        if (p.info && typeof p.info === "object")
+          out.info = pickDefined(p.info, [
+            "total_token_usage",
+            "last_token_usage",
+            "model",
+            "model_name",
+            "service_tier",
+          ]);
+        clean.payload = out;
+        return clean;
+      }
+      if (["task_started", "task_complete", "turn_aborted"].includes(p.type)) {
+        clean.payload = pickDefined(p, ["type", "turn_id", "started_at"]);
+        return clean;
+      }
+      if (p.type === "thread_settings_applied") {
+        const out = pickDefined(p, ["type", "service_tier"]);
+        if (p.thread_settings && typeof p.thread_settings === "object")
+          out.thread_settings = pickDefined(p.thread_settings, [
+            "model_provider_id",
+            "service_tier",
+          ]);
+        clean.payload = out;
+        return clean;
+      }
+      if (p.type === "user_message") {
+        clean.payload = {
+          type: "user_message",
+          message:
+            typeof p.message === "string" && p.message.startsWith("<")
+              ? "<"
+              : "u",
+        };
+        return clean;
+      }
+      return null;
+    }
+    case "thread.started":
+    case "turn.started":
+    case "turn.completed":
+      for (const k of ["thread_id", "model", "usage"])
+        if (row[k] !== undefined && row[k] !== null) clean[k] = row[k];
+      return clean;
+    default:
+      return null;
+  }
+}
+
+const CODEX_METADATA_HINTS = [
+  "session_meta",
+  "turn_context",
+  "token_count",
+  "token_usage_record",
+  "compacted",
+  "task_started",
+  "task_complete",
+  "turn_aborted",
+  "thread_settings_applied",
+  "user_message",
+  "turn.completed",
+  "turn.started",
+  "thread.started",
+];
+
+function isCodexRolloutName(name) {
+  if (name.endsWith(COMPACT_SUFFIX) || name.endsWith(".tmp")) return false;
+  const idx = name.indexOf(".jsonl");
+  if (idx <= 0) return false;
+  const suffix = name.slice(idx + 6);
+  return (
+    suffix === "" ||
+    (suffix.startsWith(".") &&
+      !suffix.endsWith(".json") &&
+      !suffix.endsWith(".json.migrated"))
+  );
+}
+
+function rolloutFilenameDate(name) {
+  const m = /^rollout-(\d{4}-\d{2}-\d{2})/.exec(name);
+  if (!m) return null;
+  const d = new Date(`${m[1]}T00:00:00Z`);
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === m[1]
+    ? m[1]
+    : null;
+}
+
+function shouldPruneCodexDir(relPosix, cutoffDate) {
+  const parts = relPosix.split("/").filter(Boolean);
+  if (parts.length === 1 && /^\d{4}$/.test(parts[0]))
+    return parts[0] < cutoffDate.slice(0, 4);
+  if (parts.length === 2 && /^\d{4}$/.test(parts[0]) && /^\d{2}$/.test(parts[1]))
+    return `${parts[0]}-${parts[1]}` < cutoffDate.slice(0, 7);
+  if (
+    parts.length >= 3 &&
+    /^\d{4}$/.test(parts[0]) &&
+    /^\d{2}$/.test(parts[1]) &&
+    /^\d{2}$/.test(parts[2])
+  ) {
+    const day = `${parts[0]}-${parts[1]}-${parts[2]}`;
+    const d = new Date(`${day}T00:00:00Z`);
+    return (
+      Number.isFinite(d.getTime()) &&
+      d.toISOString().slice(0, 10) === day &&
+      day < cutoffDate
+    );
+  }
+  return false;
+}
+
+export async function compactCodexFile(sourcePath, destinationPath) {
+  await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
+  const tempPath = `${destinationPath}.${process.pid}.tmp`;
+  const magicBuf = Buffer.alloc(4);
+  const fh = await open(sourcePath, "r");
+  let isZst = false;
+  try {
+    const { bytesRead } = await fh.read(magicBuf, 0, 4, 0);
+    isZst =
+      bytesRead === 4 &&
+      magicBuf[0] === 0x28 &&
+      magicBuf[1] === 0xb5 &&
+      magicBuf[2] === 0x2f &&
+      magicBuf[3] === 0xfd;
+  } finally {
+    await fh.close();
+  }
+
+  const rawStream = createReadStream(sourcePath);
+  const stream = isZst ? rawStream.pipe(createZstdDecompress()) : rawStream;
+  if (isZst) rawStream.on("error", (err) => stream.destroy(err));
+  const out = createWriteStream(tempPath, { mode: 0o600 });
+  let chunks = [];
+  let buffered = 0;
+  let discarding = false;
+  let kept = 0;
+
+  function emitLine(buf) {
+    const end = buf.length && buf[buf.length - 1] === 0x0d ? buf.length - 1 : buf.length;
+    if (!end) return;
+    const text = buf.subarray(0, end).toString("utf8");
+    if (!CODEX_METADATA_HINTS.some((h) => text.includes(h))) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const clean = sanitizeCodexEntry(parsed);
+    if (clean) {
+      out.write(JSON.stringify(clean) + "\n");
+      kept++;
+    }
+  }
+
+  try {
+    for await (const chunk of stream) {
+      let slice = chunk;
+      while (slice.length > 0) {
+        const nl = slice.indexOf(0x0a);
+        if (nl !== -1) {
+          if (!discarding) {
+            const head = slice.subarray(0, nl);
+            if (buffered + head.length <= MAX_CODEX_RECORD_BYTES) {
+              emitLine(
+                chunks.length ? Buffer.concat([...chunks, head]) : head,
+              );
+            }
+          }
+          chunks = [];
+          buffered = 0;
+          discarding = false;
+          slice = slice.subarray(nl + 1);
+        } else {
+          if (!discarding) {
+            if (buffered + slice.length <= MAX_CODEX_RECORD_BYTES) {
+              chunks.push(slice);
+              buffered += slice.length;
+            } else {
+              chunks = [];
+              buffered = 0;
+              discarding = true;
+            }
+          }
+          break;
+        }
+      }
+    }
+    if (!discarding && buffered > 0) emitLine(Buffer.concat(chunks));
+  } catch {
+    // Truncated zstd frames retain already extracted metadata lines.
+  } finally {
+    rawStream.destroy();
+    stream.destroy();
+    await new Promise((res, rej) => {
+      out.end(() => res());
+      out.on("error", rej);
+    });
+  }
+  await rename(tempPath, destinationPath);
+  return kept;
+}
+
+export async function stageCodex(
+  codexRoot,
+  stageHome,
+  cutoffDate = shiftISODate(dateWindow().until, -92),
+) {
+  await mkdir(stageHome, { recursive: true, mode: 0o700 });
+  const targetCodex = join(stageHome, ".codex");
+  const manifestPath = join(stageHome, "manifest.json");
+  let oldManifest = {};
+  try {
+    oldManifest = JSON.parse(await readFile(manifestPath, "utf8")) || {};
+  } catch {
+    oldManifest = {};
+  }
+  const newManifest = {};
+  const activeRel = new Set();
+  const cutoffMs = Date.parse(`${cutoffDate}T00:00:00+08:00`);
+  const nowMs = Date.now();
+  let stagedFiles = 0;
+
+  async function walkSource(subKind, srcRoot, curDir, ancestors) {
+    let canonicalDir;
+    try {
+      canonicalDir = await realpath(curDir);
+    } catch (e) {
+      if (e.code === "ENOENT") return;
+      throw new Error("无法读取 Codex 会话目录。");
+    }
+    if (ancestors.has(canonicalDir)) return;
+    ancestors.add(canonicalDir);
+    try {
+      let entries;
+      try {
+        entries = await readdir(curDir);
+      } catch (e) {
+        if (e.code === "ENOENT") return;
+        throw new Error("无法读取 Codex 会话目录。");
+      }
+      for (const name of entries) {
+        const fullPath = join(curDir, name);
+        let st;
+        try {
+          st = await stat(fullPath);
+        } catch {
+          continue;
+        }
+        const relPosix = relative(srcRoot, fullPath).split("\\").join("/");
+        if (st.isDirectory()) {
+          if (subKind === "sessions" && shouldPruneCodexDir(relPosix, cutoffDate))
+            continue;
+          await walkSource(subKind, srcRoot, fullPath, ancestors);
+        } else if (st.isFile() && isCodexRolloutName(name)) {
+          const srcLen = st.size;
+          const srcMtime = Math.trunc(st.mtimeMs);
+          const fDate = rolloutFilenameDate(name);
+        if (
+          fDate &&
+          fDate < cutoffDate &&
+          srcMtime < cutoffMs
+        )
+          continue;
+          let canonicalFile;
+          try {
+            canonicalFile = await realpath(fullPath);
+          } catch {
+            continue;
+          }
+          const isZst = name.endsWith(".jsonl.zst") || name.endsWith(".jsonl.zstd");
+          const forceCompact = isZst
+            ? srcLen >= COMPACT_ZST_BYTES
+            : srcLen >= COMPACT_JSONL_BYTES;
+          const settled = nowMs - srcMtime > 2000;
+
+          if (!forceCompact) {
+            const relKey = posix.join(subKind, relPosix);
+            const dst = join(targetCodex, ...relKey.split("/"));
+            let linked = false;
+            if (settled) {
+              try {
+                const dm = await lstat(dst);
+                if (
+                  dm.isFile() &&
+                  dm.size === srcLen &&
+                  Math.trunc(dm.mtimeMs) === srcMtime
+                )
+                  linked = true;
+              } catch {}
+            }
+            if (!linked) {
+              await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
+              await rm(dst, { force: true });
+              try {
+                await link(canonicalFile, dst);
+                linked = true;
+              } catch {
+                linked = false;
+              }
+            }
+            if (linked) {
+              activeRel.add(relKey);
+              stagedFiles++;
+              continue;
+            }
+          }
+
+          const relCompact = posix.join(subKind, `${relPosix}${COMPACT_SUFFIX}`);
+          const dst = join(targetCodex, ...relCompact.split("/"));
+          const prev = oldManifest[relCompact];
+          let cached = false;
+          if (
+            settled &&
+            Array.isArray(prev) &&
+            prev[0] === srcLen &&
+            prev[1] === srcMtime
+          ) {
+            try {
+              cached = (await lstat(dst)).isFile();
+            } catch {
+              cached = false;
+            }
+          }
+          if (!cached) await compactCodexFile(canonicalFile, dst);
+          newManifest[relCompact] = [srcLen, srcMtime];
+          activeRel.add(relCompact);
+          stagedFiles++;
+        }
+      }
+    } finally {
+      ancestors.delete(canonicalDir);
+    }
+  }
+
+  for (const sub of ["sessions", "archived_sessions"]) {
+    const src = join(codexRoot, sub);
+    await walkSource(sub, src, src, new Set());
+  }
+
+  async function sweepStale(cur, prefix) {
+    let entries;
+    try {
+      entries = await readdir(cur, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    let empty = true;
+    for (const entry of entries) {
+      const p = join(cur, entry.name);
+      const relKey = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) {
+        await rm(p, { force: true });
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (await sweepStale(p, relKey)) await rm(p, { recursive: true, force: true });
+        else empty = false;
+      } else if (!activeRel.has(relKey)) {
+        await rm(p, { force: true });
+      } else {
+        empty = false;
+      }
+    }
+    return empty;
+  }
+
+  for (const sub of ["sessions", "archived_sessions"]) {
+    const subDir = join(targetCodex, sub);
+    if (await sweepStale(subDir, sub))
+      await rm(subDir, { recursive: true, force: true });
+  }
+  const tmpManifest = `${manifestPath}.${process.pid}.tmp`;
+  await writeFile(tmpManifest, JSON.stringify(newManifest), { mode: 0o600 });
+  await rename(tmpManifest, manifestPath);
+  return stagedFiles;
+}
+
+async function mirrorRegularTree(src, dst) {
+  let entries;
+  try {
+    entries = await readdir(src, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === "ENOENT") return;
+    throw e;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const sp = join(src, entry.name);
+    const dp = join(dst, entry.name);
+    if (entry.isDirectory()) await mirrorRegularTree(sp, dp);
+    else if (entry.isFile()) {
+      await mkdir(dst, { recursive: true, mode: 0o700 });
+      try {
+        await link(sp, dp);
+      } catch {
+        await copyFile(sp, dp);
+      }
+    }
+  }
+}
+
 export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
   if (
     !Array.isArray(clients) ||
@@ -402,62 +896,112 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
     throw new Error("请选择至少一个受支持的统计来源。");
   const directory = await mkdtemp(join(tmpdir(), "aiclub-usage-"));
   try {
-    const groups = [];
     const regular = clients.filter(
       (client) => client !== "workbuddy" && !LOCAL_CLIENTS.includes(client),
     );
-    if (regular.length) groups.push({ clients: regular, home });
+    const { since, until } = dateWindow();
+    const cutoffDate = shiftISODate(until, -92);
+    const batches = [];
+
+    const codexPair = regular.filter(
+      (c) => c === "codex" || c === "openclaw",
+    );
+    if (codexPair.length) {
+      if (home) {
+        const stagedHome = join(directory, "codex-home");
+        await stageCodex(join(home, ".codex"), stagedHome, cutoffDate);
+        if (codexPair.includes("openclaw")) {
+          for (const name of [".openclaw", ".clawdbot", ".moltbot", ".moldbot"])
+            await mirrorRegularTree(join(home, name), join(stagedHome, name));
+        }
+        batches.push({ clients: codexPair, home: stagedHome });
+      } else {
+        const sourceHome = homedir();
+        const codexRoot = process.env.CODEX_HOME || join(sourceHome, ".codex");
+        const stageHome = join(
+          tokscaleConfigDir(sourceHome),
+          "aiclub-codex-stage-cli",
+        );
+        await stageCodex(codexRoot, stageHome, cutoffDate);
+        batches.push({
+          clients: codexPair,
+          codexHome: join(stageHome, ".codex"),
+        });
+      }
+    }
+
+    const claudePair = regular.filter(
+      (c) => c === "claude" || c === "opencode",
+    );
+    if (claudePair.length) batches.push({ clients: claudePair, home });
+
+    const others = regular.filter(
+      (c) => !["codex", "openclaw", "claude", "opencode"].includes(c),
+    );
+    if (others.length) batches.push({ clients: others, home });
+
     if (clients.includes("workbuddy")) {
       const staged = join(directory, "workbuddy-home");
       if (await stageWorkBuddy(home || homedir(), staged))
-        groups.push({ clients: ["workbuddy"], home: staged });
+        batches.push({ clients: ["workbuddy"], home: staged });
     }
+
     const local = clients.filter((client) => LOCAL_CLIENTS.includes(client));
-    const { since, until } = dateWindow();
     const rows = [];
     let provenance = COLLECTOR;
     if (local.length) {
       const adapter = await import("./local-usage-adapters.mjs");
-      rows.push(...await adapter.collectLocalSources(home || homedir(), local, since, until, home ? {} : process.env));
+      rows.push(
+        ...(await adapter.collectLocalSources(
+          home || homedir(),
+          local,
+          since,
+          until,
+          home ? {} : process.env,
+        )),
+      );
       provenance = adapter.LOCAL_COLLECTOR;
     }
-    for (const group of groups) {
+
+    const windowsNpx = join(
+      dirname(process.execPath),
+      "node_modules",
+      "npm",
+      "bin",
+      "npx-cli.js",
+    );
+    if (batches.length && !executable && process.platform === "win32") {
+      try {
+        await access(windowsNpx);
+      } catch {
+        throw new Error("未找到 npm，请使用包含 npm 的 Node.js 官方安装包。");
+      }
+    }
+
+    async function runBatch(batch) {
       const path = join(directory, "graph.json");
-      const { since, until } = dateWindow();
+      await rm(path, { force: true });
+      const { since: batchSince, until: batchUntil } = dateWindow();
       // No login, submit, task summary, or external-account adapters are invoked.
       const args = [
         ...(executable ? [] : ["--yes", COLLECTOR]),
         "graph",
         "--client",
-        group.clients
-          .flatMap((client) => client === "antigravity" ? antigravityClients : [client])
+        batch.clients
+          .flatMap((client) =>
+            client === "antigravity" ? antigravityClients : [client],
+          )
           .join(","),
         "--since",
-        since,
+        batchSince,
         "--until",
-        until,
+        batchUntil,
         "--no-spinner",
         "--offline",
         "--output",
         path,
       ];
-      if (group.home) args.push("--home", group.home);
-      // Run npm's JS entry point directly on Windows, avoiding cmd.exe quoting
-      // and shell interpretation of temporary directories containing spaces.
-      const windowsNpx = join(
-        dirname(process.execPath),
-        "node_modules",
-        "npm",
-        "bin",
-        "npx-cli.js",
-      );
-      if (!executable && process.platform === "win32") {
-        try {
-          await access(windowsNpx);
-        } catch {
-          throw new Error("未找到 npm，请使用包含 npm 的 Node.js 官方安装包。");
-        }
-      }
+      if (batch.home) args.push("--home", batch.home);
       await new Promise((accept, reject) => {
         const child = spawn(
           executable ||
@@ -466,7 +1010,12 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
             ? [windowsNpx, ...args]
             : args,
           {
-            env: { ...process.env, TZ: "Asia/Shanghai" },
+            env: {
+              ...process.env,
+              TZ: "Asia/Shanghai",
+              TOKSCALE_CODEX_MAX_DECODED_BYTES: CODEX_MAX_DECODED_BYTES,
+              ...(batch.codexHome ? { CODEX_HOME: batch.codexHome } : {}),
+            },
             stdio: ["ignore", "ignore", "pipe"],
             windowsHide: true,
           },
@@ -475,7 +1024,15 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
         child.stderr.on("data", (data) => {
           error = (error + data.toString()).slice(-2000);
         });
-        const timer = setTimeout(() => child.kill(), 180_000);
+        const timer = setTimeout(() => {
+          if (process.platform === "win32" && child.pid) {
+            spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+              stdio: "ignore",
+              windowsHide: true,
+            });
+          }
+          child.kill();
+        }, 180_000);
         child.on("error", (e) => {
           clearTimeout(timer);
           reject(e);
@@ -492,10 +1049,33 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
         });
       });
       const snapshot = normalizeGraph(JSON.parse(await readFile(path, "utf8")));
-      if (snapshot.rows.some((row) => !group.clients.includes(row.client)))
+      if (snapshot.rows.some((row) => !batch.clients.includes(row.client)))
         throw new Error("采集器返回了未开启来源的数据，已停止同步。");
-      rows.push(...snapshot.rows);
+      return snapshot.rows;
     }
+
+    for (const batch of batches) {
+      try {
+        rows.push(...(await runBatch(batch)));
+      } catch (err) {
+        const paired =
+          batch.clients.every((c) => c === "claude" || c === "opencode") ||
+          batch.clients.every((c) => c === "codex" || c === "openclaw");
+        if (batch.clients.length > 1 && !paired) {
+          for (const client of batch.clients)
+            rows.push(...(await runBatch({ clients: [client], home: batch.home })));
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    rows.sort(
+      (a, b) =>
+        a.date.localeCompare(b.date) ||
+        a.client.localeCompare(b.client) ||
+        a.model.localeCompare(b.model),
+    );
     return {
       version: 1,
       collector: provenance,
