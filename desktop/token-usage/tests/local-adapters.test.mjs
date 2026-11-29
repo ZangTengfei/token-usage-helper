@@ -153,6 +153,51 @@ test("unmeasured Qoder credits and text create no zero-token rows; absent adapte
     [],
   );
 });
+test("Qoder compact system usage collects real tokens with inclusive cache", async (t) => {
+  const root = await home(t);
+  await log(root, ".qoder-cn/projects/p/s.jsonl", [
+    {
+      type: "assistant",
+      timestamp: iso,
+      message: {
+        model: "qoder-compact",
+        usage: { input_tokens: 0, output_tokens: 0, credits: 9 },
+      },
+    },
+    {
+      type: "system",
+      timestamp: iso,
+      sessionId: "s",
+      uuid: "compact1",
+      compactUsage: {
+        input_tokens: 1000,
+        output_tokens: 100,
+        cache_read_input_tokens: 800,
+        cache_creation_input_tokens: 50,
+      },
+    },
+  ]);
+  const rows = await collectLocalSources(
+    root,
+    ["qoder"],
+    dateWindow().since,
+    day,
+  );
+  assert.deepEqual(rows, [
+    {
+      date: day,
+      client: "qoder",
+      model: "qoder-compact",
+      input: 150,
+      output: 100,
+      cache_read: 800,
+      cache_write: 50,
+      reasoning: 0,
+      unavailable: ["reasoning"],
+    },
+  ]);
+  assert.equal(dashboard({ rows }, { client: "qoder" }).total, 1100);
+});
 test("invalid counters or unsupported existing schema fail without overwriting prior snapshots", async (t) => {
   const root = await home(t);
   await log(root, ".qoder/projects/p/s.jsonl", [

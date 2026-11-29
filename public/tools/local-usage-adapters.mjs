@@ -448,6 +448,28 @@ export async function collectLocalSources(
                 r.session_id ||
                 session ||
                 basename(path, ".jsonl");
+              const namespace = path.includes(".qoder-cn")
+                ? "cn"
+                : client === "qoder"
+                  ? "intl"
+                  : "zcode";
+              if (
+                client === "qoder" &&
+                r.compactUsage &&
+                typeof r.compactUsage === "object"
+              ) {
+                add(
+                  client,
+                  namespace,
+                  r.uuid || r.id || `compact:${index++}`,
+                  session,
+                  r.timestamp || message.timestamp,
+                  model,
+                  counters(r.compactUsage, "qoder-compact"),
+                  epoch(r.timestamp) || 0,
+                );
+                continue;
+              }
               if (
                 !(
                   r.role === "assistant" ||
@@ -465,11 +487,7 @@ export async function collectLocalSources(
               );
               add(
                 client,
-                path.includes(".qoder-cn")
-                  ? "cn"
-                  : client === "qoder"
-                    ? "intl"
-                    : "zcode",
+                namespace,
                 message.id || r.uuid || r.id || `turn:${callIndex}`,
                 session,
                 r.timestamp || message.timestamp,

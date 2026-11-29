@@ -296,6 +296,18 @@
               "credits": 9
             }
           }
+        },
+        {
+          "type": "system",
+          "timestamp": "$ISO",
+          "sessionId": "sdk-session",
+          "uuid": "compact1",
+          "compactUsage": {
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 50
+          }
         }
       ]
     }
@@ -382,10 +394,10 @@
       "date": "$DAY",
       "client": "qoder",
       "model": "qoder-sdk",
-      "input": 10,
-      "output": 30,
-      "cache_read": 200,
-      "cache_write": 5,
+      "input": 160,
+      "output": 130,
+      "cache_read": 1000,
+      "cache_write": 55,
       "reasoning": 0,
       "unavailable": [
         "reasoning"

@@ -470,6 +470,39 @@ fn walk(
                 {
                     session = s.into();
                 }
+                let namespace = if path.to_string_lossy().contains(".qoder-cn") {
+                    "cn"
+                } else if client == "qoder" {
+                    "intl"
+                } else {
+                    "zcode"
+                };
+                if client == "qoder" {
+                    if let Some(usage) = r.get("compactUsage").filter(|v| v.is_object()) {
+                        let fallback = format!("compact:{index}");
+                        index += 1;
+                        let id = r
+                            .get("uuid")
+                            .or(r.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&fallback);
+                        let stamp = r
+                            .get("timestamp")
+                            .or(message.get("timestamp"))
+                            .unwrap_or(&Value::Null);
+                        calls.add(
+                            client,
+                            namespace,
+                            id,
+                            &session,
+                            stamp,
+                            &model,
+                            tokens(usage, "qoder-compact", false)?,
+                            epoch(stamp).unwrap_or(0),
+                        )?;
+                        continue;
+                    }
+                }
                 if !(r["role"] == "assistant"
                     || r["type"] == "assistant"
                     || message["role"] == "assistant")
@@ -496,13 +529,6 @@ fn walk(
                     .get("timestamp")
                     .or(message.get("timestamp"))
                     .unwrap_or(&Value::Null);
-                let namespace = if path.to_string_lossy().contains(".qoder-cn") {
-                    "cn"
-                } else if client == "qoder" {
-                    "intl"
-                } else {
-                    "zcode"
-                };
                 calls.add(
                     client,
                     namespace,
@@ -964,6 +990,36 @@ mod tests {
         ] {
             assert!(tokens(&u, "qoder-cli", false).is_err());
         }
+    }
+    #[test]
+    fn qoder_compact_system_usage_collects_real_tokens_with_inclusive_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let p = home.path().join(".qoder-cn/projects/p/s.jsonl");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let stamp = format!("{}T02:00:01Z", model::today());
+        fs::write(
+            p,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"assistant","timestamp":stamp,"message":{"model":"qoder-compact","usage":{"input_tokens":0,"output_tokens":0,"credits":9}}}),
+                json!({"type":"system","timestamp":stamp,"sessionId":"s","uuid":"compact1","compactUsage":{"input_tokens":1000,"output_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":50}})
+            ),
+        )
+        .unwrap();
+        let rows = collect(home.path(), &["qoder".into()]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "qoder-compact");
+        assert_eq!(
+            (
+                rows[0].input,
+                rows[0].output,
+                rows[0].cache_read,
+                rows[0].cache_write,
+                rows[0].total()
+            ),
+            (150, 100, 800, 50, 1100)
+        );
+        assert_eq!(rows[0].unavailable, vec!["reasoning"]);
     }
     #[test]
     fn credits_only_and_unsupported_schema_do_not_fabricate_usage() {
