@@ -6,6 +6,10 @@ import {
   normalizeLocalSnapshot,
   todayISO,
   shiftDate,
+  streak,
+  modelBreakdown,
+  reportSummary,
+  tokenTotal,
 } from "../renderer/analytics.mjs";
 import { UsageController } from "../core.mjs";
 const now = new Date("2026-09-17T04:00:00Z");
@@ -282,4 +286,94 @@ test("profile image URLs cannot load local files, scripts or credential URLs", a
     safeAvatarUrl("https://example.com/a.png"),
     "https://example.com/a.png",
   );
+});
+
+test("streak counts consecutive active days and forgives an empty today", () => {
+  const day = (date, total, known = true) => ({ date, known, total });
+  assert.equal(
+    streak([day("2026-09-15", 5), day("2026-09-16", 7), day("2026-09-17", 3)]),
+    3,
+  );
+  // 今天没记录不断签，从昨天起算
+  assert.equal(
+    streak([day("2026-09-15", 5), day("2026-09-16", 7), day("2026-09-17", 0)]),
+    2,
+  );
+  // 昨天也没记录，则连续中断
+  assert.equal(
+    streak([day("2026-09-15", 5), day("2026-09-16", 0), day("2026-09-17", 0)]),
+    0,
+  );
+  assert.equal(streak([day("2026-09-16", 0), day("2026-09-17", 0)]), 0);
+  assert.equal(streak([day("2026-09-17", 0)]), 0);
+  // 未发现记录（known=false）与总量为 0 同等对待
+  assert.equal(
+    streak([day("2026-09-16", 5), day("2026-09-17", 0, false)]),
+    1,
+  );
+  assert.equal(streak([]), 0);
+});
+
+test("modelBreakdown sums fields per model and tracks last used date", () => {
+  const list = modelBreakdown(snapshot.rows);
+  assert.deepEqual(list.map((m) => m.name), ["model", "other"]);
+  const model = list[0];
+  assert.equal(model.tokens, 36 * 5);
+  assert.equal(model.last, "2026-09-17");
+  assert.equal(model.activeDays, 5);
+  assert.equal(model.fields.input, 50);
+  assert.equal(model.fields.cache_read, 100);
+  const other = list[1];
+  assert.equal(other.fields.input, 100);
+  // 不含缓存口径只影响 tokens（排序随之翻转），不影响分项
+  const noCache = modelBreakdown(snapshot.rows, false);
+  assert.equal(noCache[0].name, "other");
+  assert.equal(noCache[0].tokens, 103);
+  assert.equal(noCache[0].fields.cache_read, 20);
+  assert.equal(
+    noCache.find((m) => m.name === "model").tokens,
+    13 * 5,
+  );
+});
+
+test("reportSummary supports today/7/30/90 ranges and degrades junk to 30", () => {
+  const today = reportSummary(snapshot, { range: "today", now });
+  assert.equal(today.range, 1);
+  assert.equal(today.total, 36);
+  assert.equal(today.dailyAvg, 36);
+  assert.equal(today.streak, 1);
+  assert.equal(today.activeDays, 1);
+
+  const week = reportSummary(snapshot, { range: 7, now });
+  assert.equal(week.range, 7);
+  assert.equal(week.total, 198);
+  assert.equal(week.dailyAvg, Math.round(198 / 7));
+  assert.equal(week.activeDays, 3);
+  assert.equal(week.streak, 2);
+
+  const month = reportSummary(snapshot, { range: "junk", now });
+  assert.equal(month.range, 30);
+  assert.equal(month.total, 270);
+
+  const all = reportSummary(snapshot, { range: 90, now });
+  assert.equal(all.activeDays, 6);
+  assert.equal(all.streak, 2);
+  assert.equal(all.breakdown.length, 2);
+  assert.equal(all.breakdown[0].tokens, 180);
+  assert.deepEqual(
+    all.models.reduce((s, m) => s + m.tokens, 0),
+    all.total,
+  );
+
+  const empty = reportSummary(null, { now });
+  assert.equal(empty.total, 0);
+  assert.equal(empty.streak, 0);
+  assert.deepEqual(empty.breakdown, []);
+  assert.ok(empty.days.length >= 1);
+
+  // 工具筛选与 dashboard 同口径
+  const codex = reportSummary(snapshot, { range: 90, client: "codex", now });
+  assert.equal(codex.total, 180);
+  assert.deepEqual(codex.breakdown.map((m) => m.name), ["model"]);
+  assert.equal(tokenTotal(row("2026-09-17")), 36);
 });

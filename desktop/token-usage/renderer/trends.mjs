@@ -80,35 +80,66 @@ function legend(host, names) {
     }),
   );
 }
-export function dailyChart(report, dimension, selectDay) {
-  const host = document.getElementById("daily-stack");
+// 堆叠柱状图。options 可省略（总览页用法）；报表页通过 options 传宿主容器、
+// 按名取色与单模型筛选。selectDay 不传时柱子只作展示、不可点。
+export function dailyChart(report, dimension, selectDay, options = {}) {
+  const host =
+    typeof options.host === "string"
+      ? document.getElementById(options.host)
+      : (options.host ?? document.getElementById("daily-stack"));
+  const legendHost =
+    typeof options.legendHost === "string"
+      ? document.getElementById(options.legendHost)
+      : (options.legendHost ?? document.getElementById("daily-stack-legend"));
+  const colorFor = options.colorFor;
+  const filter = options.filter || "";
   const key = dimension === "model" ? "models" : "tools";
-  const series = report[key].filter((r) => r.tokens > 0);
-  const named = series.slice(0, series.length > 8 ? 7 : 8);
-  const names = named.map((r) =>
-    key === "tools" ? CLIENTS[r.name] || r.name : r.name,
-  );
-  if (series.length > 8) names.push("其他");
+  let series = report[key].filter((r) => r.tokens > 0);
+  if (filter) series = series.filter((r) => r.name === filter);
+  const named = series.slice(0, !filter && series.length > 8 ? 7 : 8);
+  const display = (name) =>
+    key === "tools" ? CLIENTS[name] || name : name;
+  const names = named.map((r) => display(r.name));
+  if (!filter && series.length > 8) names.push("其他");
+  const colorOf = (name, index) =>
+    name === "其他"
+      ? "#82909a"
+      : colorFor
+        ? colorFor(name) || "#82909a"
+        : colors[index];
   legend(
-    document.getElementById("daily-stack-legend"),
-    names.map((n, i) => [n, colors[i]]),
+    legendHost,
+    names.map((n, i) => [n, colorOf(n, i)]),
   );
   if (!series.length) {
-    host.textContent = "当前范围暂无用量。";
+    host.textContent = filter ? "当前范围该模型暂无用量。" : "当前范围暂无用量。";
     return;
   }
-  const root = chart(host, "每日 Token 用量"),
-    max = Math.max(...report.days.map((d) => d.total)),
-    step = (right - left) / report.days.length;
-  axis(root, max);
+  const root = chart(host, "每日 Token 用量");
   const indexes = new Map(named.map((r, i) => [r.name, i]));
-  report.days.forEach((day, i) => {
+  // 其他桶只在未筛选且超出 8 个系列时存在；筛选时非目标模型直接跳过。
+  const otherAt = !filter && series.length > 8 ? names.length - 1 : -1;
+  const perDay = report.days.map((day) => {
     const values = names.map(() => 0);
-    for (const row of day[key])
-      if (row.tokens) values[indexes.get(row.name) ?? 7] += row.tokens;
+    for (const row of day[key]) {
+      if (!row.tokens) continue;
+      const at = indexes.get(row.name);
+      if (at === undefined) {
+        if (otherAt >= 0) values[otherAt] += row.tokens;
+        continue;
+      }
+      values[at] += row.tokens;
+    }
+    return values;
+  });
+  const max = Math.max(...perDay.map((v) => v.reduce((a, b) => a + b, 0)));
+  axis(root, max);
+  const step = (right - left) / report.days.length;
+  report.days.forEach((day, i) => {
+    const values = perDay[i];
     const x = left + (i + 0.5) * step;
     let y = bottom;
-    const group = svg("g", { tabindex: 0, role: "button" });
+    const group = svg("g", selectDay ? { tabindex: 0, role: "button" } : {});
     pointInfo(
       group,
       [
@@ -138,17 +169,19 @@ export function dailyChart(report, dimension, selectDay) {
           y,
           width: step * 0.78,
           height: h,
-          fill: colors[j],
+          fill: colorOf(names[j], j),
         }),
       );
     });
-    group.onclick = () => selectDay(day.date);
-    group.onkeydown = (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        selectDay(day.date);
-      }
-    };
+    if (selectDay) {
+      group.onclick = () => selectDay(day.date);
+      group.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          selectDay(day.date);
+        }
+      };
+    }
     root.append(group);
     if (
       i === report.days.length - 1 ||

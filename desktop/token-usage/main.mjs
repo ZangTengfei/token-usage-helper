@@ -186,7 +186,7 @@ else {
           else if (action === "collect")
             await controller.sync({ upload: false });
           else if (action === "open") {
-            if (!["overview", "tools", "sources", "leaderboard", "settings"].includes(value))
+            if (!["overview", "tools", "report", "sources", "leaderboard", "settings"].includes(value))
               throw new Error("无效页面");
             show();
             trayWindow?.hide();

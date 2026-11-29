@@ -42,6 +42,19 @@
                   d="m12 3 9 5-9 5-9-5 9-5Zm-9 5v9l9 5 9-5V8M12 13v9"
                 /></svg></span
             >工具与模型</button
+          ><button data-view="report">
+            <span class="nav-icon tone-green">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                aria-hidden="true"
+              >
+                <path d="M12 3a9 9 0 1 1-9 9" />
+                <path d="M12 8a4 4 0 1 1-4 4" />
+                <path d="M21 21H11" /></svg></span
+            >用量报表</button
           ><button data-view="sources">
             <span class="nav-icon tone-orange">
               <svg
@@ -285,6 +298,98 @@
               </thead>
               <tbody id="models"></tbody>
             </table>
+          </section>
+        </section>
+        <section id="report-view" class="view" hidden>
+          <div id="report-controls" class="filter-row" aria-label="报表筛选">
+            <div
+              ><span class="sr-only">工具</span
+              ><select id="report-client" aria-label="工具">
+                <option value="all">全部工具</option>
+              </select></div
+            ><div class="board-periods" role="group" aria-label="时间档位">
+              <button type="button" data-report-range="today" aria-pressed="false">今日</button>
+              <button type="button" data-report-range="7" aria-pressed="false">近 7 天</button>
+              <button type="button" data-report-range="30" aria-pressed="true">近 30 天</button>
+              <button type="button" data-report-range="90" aria-pressed="false">近 90 天</button>
+            </div
+            ><label class="check"
+              ><input
+                id="report-cache"
+                type="checkbox"
+                class="switch"
+                role="switch"
+                checked
+              />总量包含缓存</label
+            >
+          </div>
+          <div class="report-overview">
+            <article class="report-card">
+              <span>总 Token</span><strong id="report-total">—</strong
+              ><small id="report-total-note">等待本机读取</small>
+            </article>
+            <article class="report-card">
+              <span>日均 Token</span><strong id="report-daily-avg">—</strong
+              ><small id="report-daily-avg-note"></small>
+            </article>
+            <article class="report-card">
+              <span>活跃天数</span><strong id="report-active">—</strong
+              ><small id="report-active-note"></small>
+            </article>
+            <article class="report-card">
+              <span>连续天数</span><strong id="report-streak">—</strong
+              ><small id="report-streak-note"></small>
+            </article>
+            <article class="report-card">
+              <span>Top 模型</span><strong id="report-top">—</strong
+              ><small id="report-top-note"></small>
+            </article>
+          </div>
+          <div class="two-columns">
+            <section class="panel">
+              <h2>模型用量</h2>
+              <div id="report-model-donut" class="donut-layout"></div>
+            </section>
+            <section class="panel">
+              <h2>工具用量</h2>
+              <div id="report-tool-donut" class="donut-layout"></div>
+            </section>
+          </div>
+          <section class="panel">
+            <div class="section-heading">
+              <h2>每日 Token 用量</h2>
+              <span id="report-trend-subtitle" class="muted"></span>
+            </div>
+            <div id="report-trend" class="trend-plot"></div>
+            <div id="report-trend-legend" class="trend-legend"></div>
+          </section>
+          <section class="panel">
+            <div class="section-heading">
+              <h2>模型明细</h2>
+              <span class="muted">点击行筛选上方趋势，再次点击取消</span>
+            </div>
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">模型</th>
+                  <th scope="col">Token</th>
+                  <th scope="col">占比</th>
+                  <th scope="col">日均</th>
+                  <th scope="col">最近使用</th>
+                </tr>
+              </thead>
+              <tbody id="report-models"></tbody>
+            </table>
+          </section>
+          <section class="panel">
+            <h2>缓存占比</h2>
+            <div class="cache-stat report-cache-stat">
+              <span>缓存读取 + 写入 / 总 Token</span
+              ><strong id="report-cache-rate">—</strong>
+            </div>
+            <p class="hint">
+              与总览页「缓存占比」同口径；部分工具不提供缓存分项时无法计算。
+            </p>
           </section>
         </section>
         <section id="sources-view" class="view" hidden>

@@ -4,7 +4,7 @@ import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { _electron } from "playwright-core";
-import { todayISO, shiftDate, dashboard, CLIENTS } from "../renderer/analytics.mjs";
+import { todayISO, shiftDate, dashboard, reportSummary, CLIENTS } from "../renderer/analytics.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), ".."),
   repo = resolve(root, "../..");
 const output = join(repo, "output/playwright/token-usage-workbuddy");
@@ -191,6 +191,36 @@ try {
     /缓存读取|缓存写入/,
   );
   await page.screenshot({ path: join(output, "02-tools.png"), fullPage: true });
+  await page.locator("nav button[data-view=report]").click();
+  assert.equal(await page.locator("#report-view").isVisible(), true);
+  assert.equal(await page.locator("#data-controls").isVisible(), false);
+  // 报表页筛选独立于全局控件
+  assert.equal(await page.locator("#report-client").inputValue(), "all");
+  assert.equal(
+    await page.locator("[data-report-range='30']").getAttribute("aria-pressed"),
+    "true",
+  );
+  const report = reportSummary(snapshot, { range: 30, includeCache: true });
+  const compact = (n) =>
+    new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 }).format(n);
+  assert.equal(await page.locator("#report-total").innerText(), compact(report.total));
+  assert.equal(await page.locator("#report-model-donut path").count(), 3);
+  assert.equal(await page.locator("#report-tool-donut path").count(), 3);
+  assert.equal(await page.locator("#report-models tr").count(), 3);
+  assert.match(await page.locator("#report-trend svg").getAttribute("aria-label"), /每日 Token 用量/);
+  await page.locator("#report-models tr").first().click();
+  assert.match(await page.locator("#report-trend-subtitle").innerText(), /^codex-fixture · 近 30 天/);
+  assert.equal(
+    await page.locator("#report-models tr.selected td").first().innerText(),
+    "codex-fixture",
+  );
+  await page.locator("#report-models tr").first().click();
+  assert.match(await page.locator("#report-trend-subtitle").innerText(), /^全部模型 · 近 30 天/);
+  await page.locator("[data-report-range='today']").click();
+  const reportToday = reportSummary(snapshot, { range: "today", includeCache: true });
+  assert.equal(await page.locator("#report-total").innerText(), compact(reportToday.total));
+  assert.equal(await page.locator("#report-total-note").innerText(), "今日累计");
+  await page.screenshot({ path: join(output, "05-report.png"), fullPage: true });
   await page.locator("nav button[data-view=sources]").click();
   assert.equal(await page.locator("#sources-list input").count(), sourceCount);
   assert.equal(await page.locator("#sources-list .tool-mark img").count(), sourceCount);

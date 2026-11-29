@@ -104,7 +104,7 @@ async fn usage_action(
     if action == "open" {
         let view = value
             .as_str()
-            .filter(|v| ["overview", "tools", "sources", "leaderboard", "settings"].contains(v))
+            .filter(|v| ["overview", "tools", "report", "sources", "leaderboard", "settings"].contains(v))
             .ok_or("无效页面。")?;
         if let Some(w) = app.get_webview_window("tray") {
             let _ = w.hide();

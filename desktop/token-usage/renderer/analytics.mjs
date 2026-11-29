@@ -111,7 +111,7 @@ export function dashboard(
   { client = "all", includeCache = true, range = 90, now = new Date() } = {},
 ) {
   const today = todayISO(now),
-    count = [7, 30, 90].includes(Number(range)) ? Number(range) : 90,
+    count = [1, 7, 30, 90].includes(Number(range)) ? Number(range) : 90,
     start = shiftDate(today, 1 - count);
   const rows = (snapshot?.rows || []).filter(
     (r) =>
@@ -174,6 +174,80 @@ export function heatCells(days) {
   const result = [...Array(leading).fill(null), ...days];
   while (result.length % 7) result.push(null);
   return result;
+}
+
+// 连续活跃天数：今天没有记录不断签，从昨天起往前数（与 Agent2API 报表同语义）。
+export function streak(days) {
+  let count = 0;
+  for (let i = days.length - 1; i >= 0; i--) {
+    const day = days[i];
+    if (i === days.length - 1 && !(day.known && day.total > 0)) continue;
+    if (!day.known || day.total <= 0) break;
+    count++;
+  }
+  return count;
+}
+
+// 每个模型的分项用量、活跃天数与最近使用日期；tokens 跟随 includeCache 口径，分项始终是原始记录。
+export function modelBreakdown(rows, includeCache = true) {
+  const map = new Map();
+  for (const r of rows) {
+    let item = map.get(r.model);
+    if (!item)
+      map.set(
+        r.model,
+        (item = {
+          name: r.model,
+          last: "",
+          days: new Set(),
+          tokens: 0,
+          fields: Object.fromEntries(FIELDS.map((f) => [f, 0])),
+        }),
+      );
+    if (r.date > item.last) item.last = r.date;
+    item.days.add(r.date);
+    item.tokens += tokenTotal(r, includeCache);
+    for (const f of FIELDS) item.fields[f] += r[f];
+  }
+  return [...map.values()]
+    .map((item) => ({
+      name: item.name,
+      tokens: item.tokens,
+      last: item.last,
+      activeDays: item.days.size,
+      fields: item.fields,
+    }))
+    .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+}
+
+// 用量报表页数据装配：档位 today/7/30/90（非法按 30 兜底），聚合复用 dashboard。
+export function reportSummary(
+  snapshot,
+  { client = "all", range = 30, includeCache = true, now = new Date() } = {},
+) {
+  const count =
+    range === "today"
+      ? 1
+      : [7, 30, 90].includes(Number(range))
+        ? Number(range)
+        : 30;
+  const base = dashboard(snapshot, { client, range: count, includeCache, now });
+  const activeDays = base.days.filter((d) => d.known && d.total > 0).length;
+  return {
+    ...base,
+    activeDays,
+    streak: streak(base.days),
+    dailyAvg: Math.round(base.total / count),
+    breakdown: modelBreakdown(
+      (snapshot?.rows || []).filter(
+        (r) =>
+          r.date >= base.start &&
+          r.date <= base.today &&
+          (client === "all" || r.client === client),
+      ),
+      includeCache,
+    ),
+  };
 }
 
 export function syncStatus(state) {

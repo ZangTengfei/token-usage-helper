@@ -1,4 +1,5 @@
 import { dailyChart } from "./trends.mjs";
+import { renderReport, initReportControls } from "./report.mjs";
 import { mountUpdater } from "./updater.mjs";
 import { DEFAULT_CLIENTS } from "./source-catalog.mjs";
 import { safeAvatarUrl } from "./profile.mjs";
@@ -546,7 +547,12 @@ async function loadBoard(force = false) {
   if (view === "leaderboard") renderBoard();
 }
 function changeView(next) {
-  if (!["overview", "tools", "sources", "leaderboard", "settings"].includes(next)) return;
+  if (
+    !["overview", "tools", "report", "sources", "leaderboard", "settings"].includes(
+      next,
+    )
+  )
+    return;
   view = next;
   for (const control of selectControls) control.close();
   if (next === "settings" && current?.linked)
@@ -554,15 +560,17 @@ function changeView(next) {
   $("page-title").textContent = {
     overview: "总览",
     tools: "工具与模型",
+    report: "用量报表",
     sources: "统计来源",
     leaderboard: "社区 Token 排行榜",
     settings: "设置",
   }[next];
-  for (const n of ["overview", "tools", "sources", "leaderboard", "settings"])
+  for (const n of ["overview", "tools", "report", "sources", "leaderboard", "settings"])
     $(n + "-view").hidden = n !== next;
   if (next === "settings") markUpdateRead?.();
-  $("data-controls").hidden = ["settings", "sources", "leaderboard"].includes(next);
+  $("data-controls").hidden = ["settings", "sources", "leaderboard", "report"].includes(next);
   if (next === "leaderboard") void loadBoard();
+  if (next === "report") renderReport(current);
   for (const b of document.querySelectorAll("nav [data-view]")) {
     if (b.dataset.view === next) b.setAttribute("aria-current", "page");
     else b.removeAttribute("aria-current");
@@ -673,6 +681,7 @@ function render(state) {
   $("sources-count").textContent =
     `已开启 ${Object.keys(CLIENTS).filter((id) => $("source-" + id).checked).length} / ${Object.keys(CLIENTS).length}`;
   renderCharts();
+  if (view === "report") renderReport(current);
 }
 async function act(name, value) {
   try {
@@ -752,6 +761,7 @@ for (const button of document.querySelectorAll("[data-stack]")) {
 selectControls = ["client", "range"].map((id) => enhanceSelect($(id)));
 for (const id of ["client", "range", "cache"])
   $(id).onchange = () => renderCharts(true);
+initReportControls();
 for (const id of ["login", "settings-login", "reopen"])
   $(id).onclick = () => act(current?.credentialPending && id !== "reopen" ? "restore" : "login");
 $("restore-connection").onclick = () => act("restore");
@@ -779,4 +789,7 @@ const markUpdateRead = mountUpdater(window.clubUsage, document);
 window.clubUsage.subscribe(render);
 window.clubUsage.navigate(changeView);
 window.clubUsage.state().then(render);
-setInterval(renderCharts, 60_000);
+setInterval(() => {
+  renderCharts();
+  if (view === "report") renderReport(current);
+}, 60_000);
