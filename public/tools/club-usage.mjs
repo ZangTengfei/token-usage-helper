@@ -22,7 +22,9 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve, dirname, relative, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
+import { once } from "node:events";
 import { Writable } from "node:stream";
+import { finished } from "node:stream/promises";
 import { spawn } from "node:child_process";
 import { createZstdDecompress } from "node:zlib";
 
@@ -32,6 +34,9 @@ const COMPACT_ZST_BYTES = 32 * 1024 * 1024;
 const COMPACT_JSONL_BYTES = 128 * 1024 * 1024;
 const MAX_CODEX_RECORD_BYTES = 16 * 1024 * 1024;
 const COMPACT_SUFFIX = ".aiclub-compact.jsonl";
+const GROUP_TIMEOUT_MS = 180_000;
+const TOTAL_COLLECT_TIMEOUT_MS = 300_000;
+let compactTempSeq = 0;
 
 const configDir =
   process.env.CLUB_USAGE_CONFIG_DIR ||
@@ -150,11 +155,6 @@ export function dateWindow(now = new Date()) {
   const first = new Date(`${until}T00:00:00Z`);
   first.setUTCDate(first.getUTCDate() - 89);
   return { since: first.toISOString().slice(0, 10), until };
-}
-function shiftISODate(date, deltaDays) {
-  const d = new Date(`${date}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + deltaDays);
-  return d.toISOString().slice(0, 10);
 }
 export function normalizeGraph(graph, now = new Date()) {
   if (graph?.meta?.version !== "4.23.1" || !Array.isArray(graph.contributions))
@@ -533,21 +533,17 @@ export function sanitizeCodexEntry(row) {
   }
 }
 
-const CODEX_METADATA_HINTS = [
-  "session_meta",
-  "turn_context",
-  "token_count",
-  "token_usage_record",
-  "compacted",
-  "task_started",
-  "task_complete",
-  "turn_aborted",
-  "thread_settings_applied",
+const CODEX_METADATA_NEEDLES = [
+  "token_",
+  "turn_",
+  "task_",
   "user_message",
+  "session_meta",
+  "compacted",
+  "thread_settings_applied",
   "turn.completed",
-  "turn.started",
-  "thread.started",
-];
+  ".started",
+].map((s) => Buffer.from(s));
 
 function isCodexRolloutName(name) {
   if (name.endsWith(COMPACT_SUFFIX) || name.endsWith(".tmp")) return false;
@@ -571,12 +567,8 @@ function rolloutFilenameDate(name) {
     : null;
 }
 
-function shouldPruneCodexDir(relPosix, cutoffDate) {
+function sessionsDirDate(relPosix) {
   const parts = relPosix.split("/").filter(Boolean);
-  if (parts.length === 1 && /^\d{4}$/.test(parts[0]))
-    return parts[0] < cutoffDate.slice(0, 4);
-  if (parts.length === 2 && /^\d{4}$/.test(parts[0]) && /^\d{2}$/.test(parts[1]))
-    return `${parts[0]}-${parts[1]}` < cutoffDate.slice(0, 7);
   if (
     parts.length >= 3 &&
     /^\d{4}$/.test(parts[0]) &&
@@ -585,115 +577,334 @@ function shouldPruneCodexDir(relPosix, cutoffDate) {
   ) {
     const day = `${parts[0]}-${parts[1]}-${parts[2]}`;
     const d = new Date(`${day}T00:00:00Z`);
-    return (
-      Number.isFinite(d.getTime()) &&
-      d.toISOString().slice(0, 10) === day &&
-      day < cutoffDate
-    );
+    if (Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === day)
+      return day;
   }
-  return false;
+  return null;
+}
+
+function createZstFrameTracker() {
+  let state = "idle";
+  let seenFrame = false;
+  let skip = 0;
+  let lastBlock = false;
+  let hasChecksum = false;
+  const hdr = Buffer.alloc(8);
+  let hdrLen = 0;
+  return {
+    push(chunk) {
+      let i = 0;
+      while (i < chunk.length && state !== "invalid") {
+        if (skip > 0) {
+          const step = Math.min(skip, chunk.length - i);
+          skip -= step;
+          i += step;
+          if (skip === 0) {
+            if (state === "frame_hdr_rest") {
+              state = "block_hdr";
+              hdrLen = 0;
+            } else if (state === "block_body") {
+              if (lastBlock) {
+                if (hasChecksum) {
+                  state = "checksum";
+                  skip = 4;
+                } else state = "idle";
+              } else {
+                state = "block_hdr";
+                hdrLen = 0;
+              }
+            } else if (state === "checksum" || state === "skippable_body") {
+              state = "idle";
+            }
+          }
+          continue;
+        }
+        if (state === "idle") {
+          hdrLen = 0;
+          state = "magic";
+        }
+        if (state === "magic") {
+          hdr[hdrLen++] = chunk[i++];
+          if (hdrLen === 4) {
+            const m = hdr.readUInt32LE(0);
+            if (m === 0xfd2fb528) {
+              seenFrame = true;
+              state = "fhd";
+            } else if ((m & 0xfffffff0) >>> 0 === 0x184d2a50) {
+              seenFrame = true;
+              state = "skippable_len";
+              hdrLen = 0;
+            } else state = "invalid";
+          }
+        } else if (state === "skippable_len") {
+          hdr[hdrLen++] = chunk[i++];
+          if (hdrLen === 4) {
+            skip = hdr.readUInt32LE(0);
+            state = skip === 0 ? "idle" : "skippable_body";
+          }
+        } else if (state === "fhd") {
+          const fhd = chunk[i++];
+          const fcsFlag = fhd >>> 6;
+          const singleSeg = (fhd >>> 5) & 1;
+          hasChecksum = ((fhd >>> 2) & 1) === 1;
+          const dictBytes = [0, 1, 2, 4][fhd & 3];
+          const fcsBytes = fcsFlag === 0 ? (singleSeg ? 1 : 0) : 1 << fcsFlag;
+          skip = (singleSeg ? 0 : 1) + dictBytes + fcsBytes;
+          if (skip === 0) {
+            state = "block_hdr";
+            hdrLen = 0;
+          } else state = "frame_hdr_rest";
+        } else if (state === "block_hdr") {
+          hdr[hdrLen++] = chunk[i++];
+          if (hdrLen === 3) {
+            const bh = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16);
+            lastBlock = (bh & 1) === 1;
+            const btype = (bh >>> 1) & 3;
+            const bsize = bh >>> 3;
+            if (btype === 3) {
+              state = "invalid";
+              break;
+            }
+            const compLen = btype === 1 ? 1 : bsize;
+            if (compLen === 0) {
+              if (lastBlock) {
+                if (hasChecksum) {
+                  state = "checksum";
+                  skip = 4;
+                } else state = "idle";
+              } else hdrLen = 0;
+            } else {
+              state = "block_body";
+              skip = compLen;
+            }
+          }
+        }
+      }
+    },
+    isComplete() {
+      return seenFrame && state === "idle" && skip === 0;
+    },
+  };
 }
 
 export async function compactCodexFile(sourcePath, destinationPath) {
-  await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
-  const tempPath = `${destinationPath}.${process.pid}.tmp`;
-  const magicBuf = Buffer.alloc(4);
-  const fh = await open(sourcePath, "r");
-  let isZst = false;
+  const tempPath = `${destinationPath}.${process.pid}.${++compactTempSeq}.tmp`;
+  let rawStream = null;
+  let zstStream = null;
+  let out = null;
   try {
-    const { bytesRead } = await fh.read(magicBuf, 0, 4, 0);
-    isZst =
-      bytesRead === 4 &&
-      magicBuf[0] === 0x28 &&
-      magicBuf[1] === 0xb5 &&
-      magicBuf[2] === 0x2f &&
-      magicBuf[3] === 0xfd;
-  } finally {
-    await fh.close();
-  }
-
-  const rawStream = createReadStream(sourcePath);
-  const stream = isZst ? rawStream.pipe(createZstdDecompress()) : rawStream;
-  if (isZst) rawStream.on("error", (err) => stream.destroy(err));
-  const out = createWriteStream(tempPath, { mode: 0o600 });
-  let chunks = [];
-  let buffered = 0;
-  let discarding = false;
-  let kept = 0;
-
-  function emitLine(buf) {
-    const end = buf.length && buf[buf.length - 1] === 0x0d ? buf.length - 1 : buf.length;
-    if (!end) return;
-    const text = buf.subarray(0, end).toString("utf8");
-    if (!CODEX_METADATA_HINTS.some((h) => text.includes(h))) return;
-    let parsed;
+    await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
+    const magicBuf = Buffer.alloc(4);
+    const fh = await open(sourcePath, "r");
+    let hasZstMagic = false;
     try {
-      parsed = JSON.parse(text);
-    } catch {
-      return;
+      const { bytesRead } = await fh.read(magicBuf, 0, 4, 0);
+      hasZstMagic =
+        bytesRead === 4 &&
+        magicBuf[0] === 0x28 &&
+        magicBuf[1] === 0xb5 &&
+        magicBuf[2] === 0x2f &&
+        magicBuf[3] === 0xfd;
+    } finally {
+      await fh.close();
     }
-    const clean = sanitizeCodexEntry(parsed);
-    if (clean) {
-      out.write(JSON.stringify(clean) + "\n");
-      kept++;
-    }
-  }
+    const expectsZst =
+      sourcePath.endsWith(".jsonl.zst") || sourcePath.endsWith(".jsonl.zstd");
+    if (expectsZst && !hasZstMagic)
+      throw new Error("无效的 zstd 会话归档。");
 
-  try {
-    for await (const chunk of stream) {
-      let slice = chunk;
-      while (slice.length > 0) {
-        const nl = slice.indexOf(0x0a);
-        if (nl !== -1) {
-          if (!discarding) {
-            const head = slice.subarray(0, nl);
-            if (buffered + head.length <= MAX_CODEX_RECORD_BYTES) {
-              emitLine(
-                chunks.length ? Buffer.concat([...chunks, head]) : head,
-              );
-            }
-          }
-          chunks = [];
-          buffered = 0;
-          discarding = false;
-          slice = slice.subarray(nl + 1);
-        } else {
-          if (!discarding) {
-            if (buffered + slice.length <= MAX_CODEX_RECORD_BYTES) {
-              chunks.push(slice);
-              buffered += slice.length;
-            } else {
-              chunks = [];
-              buffered = 0;
-              discarding = true;
-            }
-          }
-          break;
-        }
+    rawStream = createReadStream(sourcePath);
+    let rawReadErr = null;
+    rawStream.on("error", (err) => {
+      rawReadErr ??= err;
+    });
+    const frameTracker = hasZstMagic ? createZstFrameTracker() : null;
+    if (frameTracker) rawStream.on("data", (c) => frameTracker.push(c));
+    if (hasZstMagic) {
+      zstStream = createZstdDecompress();
+      rawStream.on("error", (err) => zstStream.destroy(err));
+      rawStream.pipe(zstStream);
+    }
+    const input = zstStream || rawStream;
+
+    out = createWriteStream(tempPath, { mode: 0o600 });
+    let writeErr = null;
+    out.on("error", (err) => {
+      writeErr ??= err;
+    });
+
+    let chunks = [];
+    let buffered = 0;
+    let discarding = false;
+    let kept = 0;
+    let decodedAny = false;
+    let complete = true;
+    let outBatch = "";
+
+    function collectLine(buf) {
+      const lineSlice =
+        buf.length && buf[buf.length - 1] === 0x0d
+          ? buf.subarray(0, buf.length - 1)
+          : buf;
+      if (!lineSlice.length) return;
+      if (!CODEX_METADATA_NEEDLES.some((n) => lineSlice.includes(n))) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(lineSlice.toString("utf8"));
+      } catch {
+        return;
+      }
+      const clean = sanitizeCodexEntry(parsed);
+      if (clean) {
+        outBatch += JSON.stringify(clean) + "\n";
+        kept++;
       }
     }
-    if (!discarding && buffered > 0) emitLine(Buffer.concat(chunks));
-  } catch {
-    // Truncated zstd frames retain already extracted metadata lines.
-  } finally {
+
+    async function flushBatch() {
+      if (!outBatch) return;
+      const data = outBatch;
+      outBatch = "";
+      if (writeErr) throw writeErr;
+      if (!out.write(data)) await once(out, "drain");
+      if (writeErr) throw writeErr;
+    }
+
+    try {
+      for await (const chunk of input) {
+        if (chunk.length > 0) decodedAny = true;
+        let slice = chunk;
+        while (slice.length > 0) {
+          const nl = slice.indexOf(0x0a);
+          if (nl !== -1) {
+            if (!discarding) {
+              const head = slice.subarray(0, nl);
+              if (buffered + head.length <= MAX_CODEX_RECORD_BYTES) {
+                collectLine(
+                  chunks.length ? Buffer.concat([...chunks, head]) : head,
+                );
+              }
+            }
+            chunks = [];
+            buffered = 0;
+            discarding = false;
+            slice = slice.subarray(nl + 1);
+          } else {
+            if (!discarding) {
+              if (buffered + slice.length <= MAX_CODEX_RECORD_BYTES) {
+                chunks.push(slice);
+                buffered += slice.length;
+              } else {
+                chunks = [];
+                buffered = 0;
+                discarding = true;
+              }
+            }
+            break;
+          }
+        }
+        await flushBatch();
+      }
+      if (!discarding && buffered > 0) {
+        collectLine(Buffer.concat(chunks));
+        await flushBatch();
+      }
+    } catch (streamErr) {
+      if (writeErr) throw writeErr;
+      if (rawReadErr) throw rawReadErr;
+      if (hasZstMagic && decodedAny) {
+        complete = false;
+        await flushBatch();
+      } else {
+        throw streamErr;
+      }
+    }
+
+    if (frameTracker && !frameTracker.isComplete()) {
+      if (!decodedAny) throw new Error("不完整的 zstd 会话归档。");
+      complete = false;
+    }
     rawStream.destroy();
-    stream.destroy();
-    await new Promise((res, rej) => {
-      out.end(() => res());
-      out.on("error", rej);
-    });
+    zstStream?.destroy();
+    if (writeErr) throw writeErr;
+    out.end();
+    await finished(out);
+    await rename(tempPath, destinationPath);
+    return { kept, complete };
+  } catch (err) {
+    rawStream?.destroy();
+    zstStream?.destroy();
+    if (out) {
+      out.destroy();
+      await finished(out).catch(() => {});
+    }
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw new Error(
+      `无法提取 Codex 会话用量元数据：${err?.message || "读写失败"}`,
+      { cause: err },
+    );
   }
-  await rename(tempPath, destinationPath);
-  return kept;
+}
+
+export async function cleanupCodexLinks(stageHome) {
+  const targetCodex = join(stageHome, ".codex");
+  async function sweepNonCompact(cur) {
+    let entries;
+    try {
+      entries = await readdir(cur, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    let empty = true;
+    for (const entry of entries) {
+      const p = join(cur, entry.name);
+      if (entry.isSymbolicLink()) {
+        await rm(p, { force: true });
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (await sweepNonCompact(p))
+          await rm(p, { recursive: true, force: true });
+        else empty = false;
+      } else if (entry.name.endsWith(COMPACT_SUFFIX)) {
+        empty = false;
+      } else {
+        await rm(p, { force: true });
+      }
+    }
+    return empty;
+  }
+  let allEmpty = true;
+  for (const sub of ["sessions", "archived_sessions"]) {
+    const subDir = join(targetCodex, sub);
+    if (await sweepNonCompact(subDir))
+      await rm(subDir, { recursive: true, force: true });
+    else allEmpty = false;
+  }
+  if (allEmpty) await rm(targetCodex, { recursive: true, force: true });
 }
 
 export async function stageCodex(
   codexRoot,
   stageHome,
-  cutoffDate = shiftISODate(dateWindow().until, -92),
+  cutoffDate = dateWindow().since,
+  options = {},
 ) {
-  await mkdir(stageHome, { recursive: true, mode: 0o700 });
+  const {
+    compactZstBytes = COMPACT_ZST_BYTES,
+    compactJsonlBytes = COMPACT_JSONL_BYTES,
+  } = options;
+  try {
+    await mkdir(stageHome, { recursive: true, mode: 0o700 });
+  } catch {
+    throw new Error("无法创建 Codex 采集缓存目录。");
+  }
   const targetCodex = join(stageHome, ".codex");
+  try {
+    await mkdir(targetCodex, { recursive: true, mode: 0o700 });
+  } catch {
+    throw new Error("无法创建 Codex 采集缓存目录。");
+  }
   const manifestPath = join(stageHome, "manifest.json");
   let oldManifest = {};
   try {
@@ -711,9 +922,8 @@ export async function stageCodex(
     let canonicalDir;
     try {
       canonicalDir = await realpath(curDir);
-    } catch (e) {
-      if (e.code === "ENOENT") return;
-      throw new Error("无法读取 Codex 会话目录。");
+    } catch {
+      return;
     }
     if (ancestors.has(canonicalDir)) return;
     ancestors.add(canonicalDir);
@@ -721,9 +931,8 @@ export async function stageCodex(
       let entries;
       try {
         entries = await readdir(curDir);
-      } catch (e) {
-        if (e.code === "ENOENT") return;
-        throw new Error("无法读取 Codex 会话目录。");
+      } catch {
+        return;
       }
       for (const name of entries) {
         const fullPath = join(curDir, name);
@@ -735,29 +944,26 @@ export async function stageCodex(
         }
         const relPosix = relative(srcRoot, fullPath).split("\\").join("/");
         if (st.isDirectory()) {
-          if (subKind === "sessions" && shouldPruneCodexDir(relPosix, cutoffDate))
-            continue;
           await walkSource(subKind, srcRoot, fullPath, ancestors);
         } else if (st.isFile() && isCodexRolloutName(name)) {
           const srcLen = st.size;
           const srcMtime = Math.trunc(st.mtimeMs);
-          const fDate = rolloutFilenameDate(name);
-        if (
-          fDate &&
-          fDate < cutoffDate &&
-          srcMtime < cutoffMs
-        )
-          continue;
+          const sessionDate =
+            rolloutFilenameDate(name) ||
+            (subKind === "sessions" ? sessionsDirDate(relPosix) : null);
+          if (sessionDate && sessionDate < cutoffDate && srcMtime < cutoffMs)
+            continue;
           let canonicalFile;
           try {
             canonicalFile = await realpath(fullPath);
           } catch {
             continue;
           }
-          const isZst = name.endsWith(".jsonl.zst") || name.endsWith(".jsonl.zstd");
+          const isZst =
+            name.endsWith(".jsonl.zst") || name.endsWith(".jsonl.zstd");
           const forceCompact = isZst
-            ? srcLen >= COMPACT_ZST_BYTES
-            : srcLen >= COMPACT_JSONL_BYTES;
+            ? srcLen >= compactZstBytes
+            : srcLen >= compactJsonlBytes;
           const settled = nowMs - srcMtime > 2000;
 
           if (!forceCompact) {
@@ -776,9 +982,9 @@ export async function stageCodex(
               } catch {}
             }
             if (!linked) {
-              await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
-              await rm(dst, { force: true });
               try {
+                await mkdir(dirname(dst), { recursive: true, mode: 0o700 });
+                await rm(dst, { force: true });
                 await link(canonicalFile, dst);
                 linked = true;
               } catch {
@@ -808,10 +1014,21 @@ export async function stageCodex(
               cached = false;
             }
           }
-          if (!cached) await compactCodexFile(canonicalFile, dst);
-          newManifest[relCompact] = [srcLen, srcMtime];
-          activeRel.add(relCompact);
-          stagedFiles++;
+          if (cached) {
+            newManifest[relCompact] = [srcLen, srcMtime];
+            activeRel.add(relCompact);
+            stagedFiles++;
+          } else {
+            try {
+              const outcome = await compactCodexFile(canonicalFile, dst);
+              if (outcome.complete)
+                newManifest[relCompact] = [srcLen, srcMtime];
+              activeRel.add(relCompact);
+              stagedFiles++;
+            } catch {
+              // Skip unreadable or broken individual rollout files without aborting sync.
+            }
+          }
         }
       }
     } finally {
@@ -840,7 +1057,8 @@ export async function stageCodex(
         continue;
       }
       if (entry.isDirectory()) {
-        if (await sweepStale(p, relKey)) await rm(p, { recursive: true, force: true });
+        if (await sweepStale(p, relKey))
+          await rm(p, { recursive: true, force: true });
         else empty = false;
       } else if (!activeRel.has(relKey)) {
         await rm(p, { force: true });
@@ -856,9 +1074,13 @@ export async function stageCodex(
     if (await sweepStale(subDir, sub))
       await rm(subDir, { recursive: true, force: true });
   }
-  const tmpManifest = `${manifestPath}.${process.pid}.tmp`;
-  await writeFile(tmpManifest, JSON.stringify(newManifest), { mode: 0o600 });
-  await rename(tmpManifest, manifestPath);
+  const tmpManifest = `${manifestPath}.${process.pid}.${++compactTempSeq}.tmp`;
+  try {
+    await writeFile(tmpManifest, JSON.stringify(newManifest), { mode: 0o600 });
+    await rename(tmpManifest, manifestPath);
+  } catch {
+    await rm(tmpManifest, { force: true }).catch(() => {});
+  }
   return stagedFiles;
 }
 
@@ -886,7 +1108,12 @@ async function mirrorRegularTree(src, dst) {
   }
 }
 
-export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
+export async function collect(
+  executable,
+  clients = DEFAULT_CLIENTS,
+  home,
+  options = {},
+) {
   if (
     !Array.isArray(clients) ||
     !clients.length ||
@@ -894,39 +1121,75 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
     new Set(clients).size !== clients.length
   )
     throw new Error("请选择至少一个受支持的统计来源。");
+  const {
+    codexStageOptions,
+    groupTimeoutMs = GROUP_TIMEOUT_MS,
+    totalTimeoutMs = TOTAL_COLLECT_TIMEOUT_MS,
+  } = options;
+  const deadline = Date.now() + totalTimeoutMs;
+  function remainingMs() {
+    const rem = deadline - Date.now();
+    if (rem <= 0) {
+      const err = new Error("采集超时，请稍后重试。");
+      err.timedOut = true;
+      throw err;
+    }
+    return rem;
+  }
+
   const directory = await mkdtemp(join(tmpdir(), "aiclub-usage-"));
+  let persistentCodexStage = null;
   try {
     const regular = clients.filter(
       (client) => client !== "workbuddy" && !LOCAL_CLIENTS.includes(client),
     );
     const { since, until } = dateWindow();
-    const cutoffDate = shiftISODate(until, -92);
+    const cutoffDate = since;
     const batches = [];
+    const codexEnabled = regular.includes("codex");
+    if (!home && !codexEnabled) {
+      const staleStage = join(
+        tokscaleConfigDir(homedir()),
+        "aiclub-codex-stage-cli",
+      );
+      await rm(staleStage, { recursive: true, force: true }).catch(() => {});
+    }
 
     const codexPair = regular.filter(
       (c) => c === "codex" || c === "openclaw",
     );
     if (codexPair.length) {
-      if (home) {
-        const stagedHome = join(directory, "codex-home");
-        await stageCodex(join(home, ".codex"), stagedHome, cutoffDate);
-        if (codexPair.includes("openclaw")) {
-          for (const name of [".openclaw", ".clawdbot", ".moltbot", ".moldbot"])
-            await mirrorRegularTree(join(home, name), join(stagedHome, name));
+      remainingMs();
+      if (codexEnabled) {
+        if (home) {
+          const stagedHome = join(directory, "codex-home");
+          await stageCodex(
+            join(home, ".codex"),
+            stagedHome,
+            cutoffDate,
+            codexStageOptions,
+          );
+          if (codexPair.includes("openclaw")) {
+            for (const name of [".openclaw", ".clawdbot", ".moltbot", ".moldbot"])
+              await mirrorRegularTree(join(home, name), join(stagedHome, name));
+          }
+          batches.push({ clients: codexPair, home: stagedHome });
+        } else {
+          const sourceHome = homedir();
+          const codexRoot = process.env.CODEX_HOME || join(sourceHome, ".codex");
+          const stageHome = join(
+            tokscaleConfigDir(sourceHome),
+            "aiclub-codex-stage-cli",
+          );
+          await stageCodex(codexRoot, stageHome, cutoffDate, codexStageOptions);
+          persistentCodexStage = stageHome;
+          batches.push({
+            clients: codexPair,
+            codexHome: join(stageHome, ".codex"),
+          });
         }
-        batches.push({ clients: codexPair, home: stagedHome });
       } else {
-        const sourceHome = homedir();
-        const codexRoot = process.env.CODEX_HOME || join(sourceHome, ".codex");
-        const stageHome = join(
-          tokscaleConfigDir(sourceHome),
-          "aiclub-codex-stage-cli",
-        );
-        await stageCodex(codexRoot, stageHome, cutoffDate);
-        batches.push({
-          clients: codexPair,
-          codexHome: join(stageHome, ".codex"),
-        });
+        batches.push({ clients: codexPair, home });
       }
     }
 
@@ -941,6 +1204,7 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
     if (others.length) batches.push({ clients: others, home });
 
     if (clients.includes("workbuddy")) {
+      remainingMs();
       const staged = join(directory, "workbuddy-home");
       if (await stageWorkBuddy(home || homedir(), staged))
         batches.push({ clients: ["workbuddy"], home: staged });
@@ -950,6 +1214,7 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
     const rows = [];
     let provenance = COLLECTOR;
     if (local.length) {
+      remainingMs();
       const adapter = await import("./local-usage-adapters.mjs");
       rows.push(
         ...(await adapter.collectLocalSources(
@@ -979,6 +1244,7 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
     }
 
     async function runBatch(batch) {
+      const waitMs = Math.min(groupTimeoutMs, remainingMs());
       const path = join(directory, "graph.json");
       await rm(path, { force: true });
       const { since: batchSince, until: batchUntil } = dateWindow();
@@ -1021,31 +1287,48 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
           },
         );
         let error = "";
+        let timedOut = false;
         child.stderr.on("data", (data) => {
           error = (error + data.toString()).slice(-2000);
         });
         const timer = setTimeout(() => {
+          timedOut = true;
           if (process.platform === "win32" && child.pid) {
-            spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-              stdio: "ignore",
-              windowsHide: true,
-            });
+            try {
+              const killer = spawn(
+                "taskkill",
+                ["/PID", String(child.pid), "/T", "/F"],
+                {
+                  stdio: "ignore",
+                  windowsHide: true,
+                },
+              );
+              killer.on("error", () => {});
+            } catch {}
           }
           child.kill();
-        }, 180_000);
+        }, waitMs);
         child.on("error", (e) => {
           clearTimeout(timer);
           reject(e);
         });
         child.on("close", (code) => {
           clearTimeout(timer);
-          code === 0
-            ? accept()
-            : reject(
-                new Error(
-                  `采集失败（${code ?? "超时"}），请稍后重试。${error ? "\n" + error : ""}`,
-                ),
-              );
+          if (code === 0 && !timedOut) {
+            accept();
+          } else if (timedOut) {
+            const timeoutErr = new Error(
+              `采集超时，请稍后重试。${error ? "\n" + error : ""}`,
+            );
+            timeoutErr.timedOut = true;
+            reject(timeoutErr);
+          } else {
+            reject(
+              new Error(
+                `采集失败（${code ?? "未知"}），请稍后重试。${error ? "\n" + error : ""}`,
+              ),
+            );
+          }
         });
       });
       const snapshot = normalizeGraph(JSON.parse(await readFile(path, "utf8")));
@@ -1061,9 +1344,11 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
         const paired =
           batch.clients.every((c) => c === "claude" || c === "opencode") ||
           batch.clients.every((c) => c === "codex" || c === "openclaw");
-        if (batch.clients.length > 1 && !paired) {
+        if (err?.timedOut && batch.clients.length > 1 && !paired) {
           for (const client of batch.clients)
-            rows.push(...(await runBatch({ clients: [client], home: batch.home })));
+            rows.push(
+              ...(await runBatch({ clients: [client], home: batch.home })),
+            );
         } else {
           throw err;
         }
@@ -1083,6 +1368,9 @@ export async function collect(executable, clients = DEFAULT_CLIENTS, home) {
       rows,
     };
   } finally {
+    if (persistentCodexStage) {
+      await cleanupCodexLinks(persistentCodexStage).catch(() => {});
+    }
     await rm(directory, { recursive: true, force: true });
   }
 }

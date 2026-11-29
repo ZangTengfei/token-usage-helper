@@ -2,23 +2,46 @@
 //!
 //! Tokscale walks every historical `YYYY/MM/DD` folder under `.codex/sessions`
 //! regardless of `--since`, and aborts compressed `.jsonl.zst` rollouts whose
-//! decoded stream exceeds its 1 GiB limit without caching them. Pruning
-//! pre-window folders and compacting oversized/cross-device rollouts into
-//! metadata-only JSONL prevents multi-minute rescans and 180s sync timeouts.
-use chrono::{Datelike, NaiveDate};
+//! decoded stream exceeds its 1 GiB limit without caching them. Skipping
+//! untouched pre-window rollouts and compacting oversized/cross-device rollouts
+//! into metadata-only JSONL prevents multi-minute rescans and 180s sync timeouts.
+use chrono::NaiveDate;
+use memchr::memmem::Finder;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const COMPACT_ZST_BYTES: u64 = 32 * 1024 * 1024;
-const COMPACT_JSONL_BYTES: u64 = 128 * 1024 * 1024;
+pub const COMPACT_ZST_BYTES: u64 = 32 * 1024 * 1024;
+pub const COMPACT_JSONL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
-const COMPACT_SUFFIX: &str = ".aiclub-compact.jsonl";
+pub const COMPACT_SUFFIX: &str = ".aiclub-compact.jsonl";
+
+#[derive(Debug, Clone, Copy)]
+pub struct StageOptions {
+    pub compact_zst_bytes: u64,
+    pub compact_jsonl_bytes: u64,
+}
+
+impl Default for StageOptions {
+    fn default() -> Self {
+        Self {
+            compact_zst_bytes: COMPACT_ZST_BYTES,
+            compact_jsonl_bytes: COMPACT_JSONL_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompactOutcome {
+    pub(crate) kept: usize,
+    pub(crate) complete: bool,
+}
 
 fn pick(value: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
@@ -171,22 +194,21 @@ pub fn sanitize_entry(row: &Value) -> Option<Value> {
 }
 
 fn might_contain_metadata(line: &[u8]) -> bool {
-    const HINTS: &[&[u8]] = &[
-        b"session_meta",
-        b"turn_context",
-        b"token_count",
-        b"token_usage_record",
-        b"compacted",
-        b"task_started",
-        b"task_complete",
-        b"turn_aborted",
-        b"thread_settings_applied",
-        b"user_message",
-        b"turn.completed",
-        b"turn.started",
-        b"thread.started",
-    ];
-    HINTS.iter().any(|h| line.windows(h.len()).any(|w| w == *h))
+    static FINDERS: OnceLock<[Finder<'static>; 9]> = OnceLock::new();
+    let finders = FINDERS.get_or_init(|| {
+        [
+            Finder::new(b"token_"),
+            Finder::new(b"turn_"),
+            Finder::new(b"task_"),
+            Finder::new(b"user_message"),
+            Finder::new(b"session_meta"),
+            Finder::new(b"compacted"),
+            Finder::new(b"thread_settings_applied"),
+            Finder::new(b"turn.completed"),
+            Finder::new(b".started"),
+        ]
+    });
+    finders.iter().any(|f| f.find(line).is_some())
 }
 
 fn is_rollout_filename(name: &str) -> bool {
@@ -213,6 +235,22 @@ fn filename_rollout_date(name: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(rest.get(..10)?, "%Y-%m-%d").ok()
 }
 
+fn sessions_dir_date(rel: &Path) -> Option<NaiveDate> {
+    let mut comps = rel.components().filter_map(|c| c.as_os_str().to_str());
+    let (y, m, d) = (comps.next()?, comps.next()?, comps.next()?);
+    if y.len() == 4
+        && m.len() == 2
+        && d.len() == 2
+        && y.bytes().all(|b| b.is_ascii_digit())
+        && m.bytes().all(|b| b.is_ascii_digit())
+        && d.bytes().all(|b| b.is_ascii_digit())
+    {
+        NaiveDate::parse_from_str(&format!("{y}-{m}-{d}"), "%Y-%m-%d").ok()
+    } else {
+        None
+    }
+}
+
 fn mtime_ns(meta: &fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -228,11 +266,31 @@ fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-fn compact_stream<R: Read>(mut reader: R, destination: &Path) -> std::io::Result<usize> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
+struct TrackIoReader<R> {
+    inner: R,
+    io_error: Option<std::io::Error>,
+}
+
+impl<R: Read> Read for TrackIoReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(e),
+            Err(e) => {
+                self.io_error = Some(std::io::Error::new(e.kind(), e.to_string()));
+                Err(e)
+            }
+        }
     }
-    let mut temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
+}
+
+fn compact_to_temp<R: Read>(
+    reader: &mut R,
+    parent_dir: &Path,
+    allow_zst_truncation: bool,
+) -> std::io::Result<(tempfile::NamedTempFile, CompactOutcome)> {
+    fs::create_dir_all(parent_dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -243,6 +301,8 @@ fn compact_stream<R: Read>(mut reader: R, destination: &Path) -> std::io::Result
     let mut line = Vec::with_capacity(8 * 1024);
     let mut discarding = false;
     let mut kept = 0usize;
+    let mut decoded_any = false;
+    let mut complete = true;
 
     let mut process_line =
         |raw: &[u8], out: &mut BufWriter<&mut fs::File>| -> std::io::Result<()> {
@@ -263,23 +323,28 @@ fn compact_stream<R: Read>(mut reader: R, destination: &Path) -> std::io::Result
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => n,
+            Ok(n) => {
+                decoded_any = true;
+                n
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            // A truncated or partially written zstd frame should preserve already
-            // decoded usage records rather than aborting the whole 90-day sync.
-            Err(_) => break,
+            // Preserve already-extracted usage lines when a zstd frame is truncated
+            // at EOF, but mark incomplete so it is not permanently cached in manifest.
+            Err(_) if allow_zst_truncation && decoded_any => {
+                complete = false;
+                break;
+            }
+            Err(e) => return Err(e),
         };
         let mut slice = &chunk[..read];
         while !slice.is_empty() {
-            if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
-                if !discarding {
-                    if line.len() + nl <= MAX_RECORD_BYTES {
-                        if line.is_empty() {
-                            process_line(&slice[..nl], &mut writer)?;
-                        } else {
-                            line.extend_from_slice(&slice[..nl]);
-                            process_line(&line, &mut writer)?;
-                        }
+            if let Some(nl) = memchr::memchr(b'\n', slice) {
+                if !discarding && line.len() + nl <= MAX_RECORD_BYTES {
+                    if line.is_empty() {
+                        process_line(&slice[..nl], &mut writer)?;
+                    } else {
+                        line.extend_from_slice(&slice[..nl]);
+                        process_line(&line, &mut writer)?;
                     }
                 }
                 line.clear();
@@ -303,54 +368,53 @@ fn compact_stream<R: Read>(mut reader: R, destination: &Path) -> std::io::Result
     }
     writer.flush()?;
     drop(writer);
-    temp.persist(destination).map_err(|e| e.error)?;
-    Ok(kept)
+    Ok((temp, CompactOutcome { kept, complete }))
 }
 
-pub(crate) fn compact_file(source: &Path, destination: &Path) -> std::io::Result<usize> {
+pub(crate) fn compact_file(source: &Path, destination: &Path) -> std::io::Result<CompactOutcome> {
     let mut file = fs::File::open(source)?;
     let mut magic = [0u8; 4];
-    let n = file.read(&mut magic)?;
+    let mut magic_len = 0usize;
+    while magic_len < 4 {
+        match file.read(&mut magic[magic_len..]) {
+            Ok(0) => break,
+            Ok(n) => magic_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
-    if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        let decoder = zstd::stream::read::Decoder::new(file)?;
-        compact_stream(decoder, destination)
-    } else {
-        compact_stream(file, destination)
+    let has_zst_magic = magic_len == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd];
+    let expects_zst = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(is_zst_filename);
+    if expects_zst && !has_zst_magic {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "无效的 zstd 会话归档。",
+        ));
     }
-}
-
-fn should_prune_sessions_dir(rel: &Path, cutoff: NaiveDate) -> bool {
-    let parts: Vec<&str> = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect();
-    match parts.as_slice() {
-        [y] if y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()) => y
-            .parse::<i32>()
-            .is_ok_and(|year| year < cutoff.year_ce().1 as i32),
-        [y, m]
-            if y.len() == 4
-                && m.len() == 2
-                && y.bytes().all(|b| b.is_ascii_digit())
-                && m.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            let cut_ym = cutoff.format("%Y-%m").to_string();
-            format!("{y}-{m}") < cut_ym
+    let parent = destination.parent().unwrap_or(Path::new("."));
+    if has_zst_magic {
+        let mut tracked = TrackIoReader {
+            inner: file,
+            io_error: None,
+        };
+        let mut decoder = zstd::stream::read::Decoder::new(&mut tracked)?;
+        let res = compact_to_temp(&mut decoder, parent, true);
+        drop(decoder);
+        if let Some(io_err) = tracked.io_error {
+            return Err(io_err);
         }
-        [y, m, d, ..]
-            if y.len() == 4
-                && m.len() == 2
-                && d.len() == 2
-                && y.bytes().all(|b| b.is_ascii_digit())
-                && m.bytes().all(|b| b.is_ascii_digit())
-                && d.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            NaiveDate::parse_from_str(&format!("{y}-{m}-{d}"), "%Y-%m-%d")
-                .is_ok_and(|date| date < cutoff)
-        }
-        _ => false,
+        let (temp, outcome) = res?;
+        temp.persist(destination).map_err(|e| e.error)?;
+        Ok(outcome)
+    } else {
+        let (temp, outcome) = compact_to_temp(&mut file, parent, false)?;
+        temp.persist(destination).map_err(|e| e.error)?;
+        Ok(outcome)
     }
 }
 
@@ -359,6 +423,7 @@ struct StageCtx<'a> {
     cutoff_date: NaiveDate,
     cutoff_ns: u64,
     now_ns: u64,
+    options: StageOptions,
     old_manifest: BTreeMap<String, (u64, u64)>,
     new_manifest: BTreeMap<String, (u64, u64)>,
     active_rel: HashSet<PathBuf>,
@@ -371,40 +436,29 @@ fn walk_source(
     cur_dir: &Path,
     ancestors: &mut HashSet<PathBuf>,
     ctx: &mut StageCtx<'_>,
-) -> Result<(), String> {
-    let canonical_dir = match fs::canonicalize(cur_dir) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("无法读取 Codex 会话目录。".into()),
+) {
+    let Ok(canonical_dir) = fs::canonicalize(cur_dir) else {
+        return;
     };
     if !ancestors.insert(canonical_dir.clone()) {
-        return Ok(());
+        return;
     }
-    let entries = match fs::read_dir(cur_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            ancestors.remove(&canonical_dir);
-            return Ok(());
-        }
-        Err(_) => {
-            ancestors.remove(&canonical_dir);
-            return Err("无法读取 Codex 会话目录。".into());
-        }
+    let Ok(entries) = fs::read_dir(cur_dir) else {
+        ancestors.remove(&canonical_dir);
+        return;
     };
-    for entry in entries {
-        let entry = entry.map_err(|_| "无法读取 Codex 会话目录。")?;
+    for entry in entries.flatten() {
         let path = entry.path();
-        let meta = match fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => continue,
+        let meta = match entry.file_type() {
+            Ok(ft) if !ft.is_symlink() => entry.metadata(),
+            _ => fs::metadata(&path),
+        };
+        let Ok(meta) = meta else {
+            continue;
         };
         let rel = path.strip_prefix(src_root).unwrap_or(&path);
         if meta.is_dir() {
-            if sub_kind == "sessions" && should_prune_sessions_dir(rel, ctx.cutoff_date) {
-                continue;
-            }
-            walk_source(sub_kind, src_root, &path, ancestors, ctx)?;
+            walk_source(sub_kind, src_root, &path, ancestors, ctx);
         } else if meta.is_file() {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
@@ -414,20 +468,22 @@ fn walk_source(
             }
             let src_len = meta.len();
             let src_mtime = mtime_ns(&meta);
-            if filename_rollout_date(name).is_some_and(|d| d < ctx.cutoff_date)
-                && src_mtime < ctx.cutoff_ns
-            {
+            let session_date = filename_rollout_date(name).or_else(|| {
+                (sub_kind == "sessions")
+                    .then(|| sessions_dir_date(rel))
+                    .flatten()
+            });
+            if session_date.is_some_and(|d| d < ctx.cutoff_date) && src_mtime < ctx.cutoff_ns {
                 continue;
             }
-            let canonical_file = match fs::canonicalize(&path) {
-                Ok(p) => p,
-                Err(_) => continue,
+            let Ok(canonical_file) = fs::canonicalize(&path) else {
+                continue;
             };
             let zst = is_zst_filename(name);
             let force_compact = if zst {
-                src_len >= COMPACT_ZST_BYTES
+                src_len >= ctx.options.compact_zst_bytes
             } else {
-                src_len >= COMPACT_JSONL_BYTES
+                src_len >= ctx.options.compact_jsonl_bytes
             };
             let settled = ctx.now_ns.saturating_sub(src_mtime) > 2_000_000_000;
 
@@ -443,11 +499,10 @@ fn walk_source(
                 let linked = if reusable {
                     true
                 } else {
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent).map_err(|_| "无法创建 Codex 缓存目录。")?;
+                    dst.parent().is_none_or(|p| fs::create_dir_all(p).is_ok()) && {
+                        let _ = fs::remove_file(&dst);
+                        fs::hard_link(&canonical_file, &dst).is_ok()
                     }
-                    let _ = fs::remove_file(&dst);
-                    fs::hard_link(&canonical_file, &dst).is_ok()
                 };
                 if linked {
                     ctx.active_rel.insert(rel_dst);
@@ -463,17 +518,20 @@ fn walk_source(
             let cached = settled
                 && ctx.old_manifest.get(&key) == Some(&(src_len, src_mtime))
                 && fs::symlink_metadata(&dst).is_ok_and(|dm| dm.file_type().is_file());
-            if !cached {
-                compact_file(&canonical_file, &dst)
-                    .map_err(|_| "无法提取 Codex 会话用量元数据。")?;
+            if cached {
+                ctx.new_manifest.insert(key, (src_len, src_mtime));
+                ctx.active_rel.insert(rel_compact);
+                ctx.staged_files += 1;
+            } else if let Ok(outcome) = compact_file(&canonical_file, &dst) {
+                if outcome.complete {
+                    ctx.new_manifest.insert(key, (src_len, src_mtime));
+                }
+                ctx.active_rel.insert(rel_compact);
+                ctx.staged_files += 1;
             }
-            ctx.new_manifest.insert(key, (src_len, src_mtime));
-            ctx.active_rel.insert(rel_compact);
-            ctx.staged_files += 1;
         }
     }
     ancestors.remove(&canonical_dir);
-    Ok(())
 }
 
 fn sweep_stale(root: &Path, cur: &Path, active: &HashSet<PathBuf>) -> bool {
@@ -508,10 +566,75 @@ fn sweep_stale(root: &Path, cur: &Path, active: &HashSet<PathBuf>) -> bool {
     empty
 }
 
+fn sweep_non_compact(cur: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(cur) else {
+        return true;
+    };
+    let mut empty = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+            continue;
+        }
+        if ft.is_dir() {
+            if sweep_non_compact(&path) {
+                let _ = fs::remove_dir(&path);
+            } else {
+                empty = false;
+            }
+        } else if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(COMPACT_SUFFIX))
+        {
+            empty = false;
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    empty
+}
+
+/// Remove ephemeral raw-rollout hardlinks after tokscale finishes while keeping
+/// privacy-stripped `*.aiclub-compact.jsonl` outputs and `manifest.json`.
+pub fn cleanup_links(stage_home: &Path) {
+    let target_codex = stage_home.join(".codex");
+    if !target_codex.exists() {
+        return;
+    }
+    let mut all_empty = true;
+    for sub in ["sessions", "archived_sessions"] {
+        let dir = target_codex.join(sub);
+        if dir.exists() {
+            if sweep_non_compact(&dir) {
+                let _ = fs::remove_dir(&dir);
+            } else {
+                all_empty = false;
+            }
+        }
+    }
+    if all_empty {
+        let _ = fs::remove_dir(&target_codex);
+    }
+}
+
 pub fn stage(
     codex_root: &Path,
     stage_home: &Path,
     cutoff_date: NaiveDate,
+) -> Result<usize, String> {
+    stage_with_options(codex_root, stage_home, cutoff_date, StageOptions::default())
+}
+
+pub fn stage_with_options(
+    codex_root: &Path,
+    stage_home: &Path,
+    cutoff_date: NaiveDate,
+    options: StageOptions,
 ) -> Result<usize, String> {
     fs::create_dir_all(stage_home).map_err(|_| "无法创建 Codex 采集缓存目录。")?;
     #[cfg(unix)]
@@ -520,6 +643,7 @@ pub fn stage(
         let _ = fs::set_permissions(stage_home, fs::Permissions::from_mode(0o700));
     }
     let target_codex = stage_home.join(".codex");
+    fs::create_dir_all(&target_codex).map_err(|_| "无法创建 Codex 采集缓存目录。")?;
     let manifest_path = stage_home.join("manifest.json");
     let old_manifest: BTreeMap<String, (u64, u64)> = fs::read(&manifest_path)
         .ok()
@@ -533,6 +657,7 @@ pub fn stage(
         cutoff_date,
         cutoff_ns,
         now_ns: now_ns(),
+        options,
         old_manifest,
         new_manifest: BTreeMap::new(),
         active_rel: HashSet::new(),
@@ -541,7 +666,7 @@ pub fn stage(
     for sub in ["sessions", "archived_sessions"] {
         let src = codex_root.join(sub);
         let mut ancestors = HashSet::new();
-        walk_source(sub, &src, &src, &mut ancestors, &mut ctx)?;
+        walk_source(sub, &src, &src, &mut ancestors, &mut ctx);
     }
     for sub in ["sessions", "archived_sessions"] {
         let dir = target_codex.join(sub);
