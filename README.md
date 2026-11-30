@@ -43,7 +43,9 @@ npm run build
 
 正式版本只从 `main` 发布，签名密钥、对象存储和后台账号保存在 GitHub 环境 `desktop-release`，运行前需要维护者批准。
 
-1. 提交并合并版本号改动：`npm run version:set -- 0.5.20`，它会同步 `desktop/token-usage-tauri` 的五份版本清单。
+1. 合并升版 PR。`main` 有新提交时，「准备升版 PR」会按上一个 `v*` tag 之后的提交标题推算版本号，并创建或更新分支 `chore/release-next` 上的升版 PR，正文列出这次的新功能和修复：有 `feat` 升次版本（0.5.26 → 0.6.0），只有 `fix` 或 `perf` 升补丁位（0.5.26 → 0.5.27），只有 `docs`、`ci`、`chore` 等提交时不开 PR。已合并的升版在发版前不会再被推高。
+   - 这个流程用仓库密钥 `RELEASE_PR_TOKEN` 推分支和开 PR：一个只授权本仓库、带 Contents 和 Pull requests 读写权限的 fine-grained PAT。默认的 `GITHUB_TOKEN` 开出的 PR 不会触发必过检查。未配置时流程只给出警告。
+   - 想用别的版本号，或没有配置密钥时，手动提交并合并：`npm run version:set -- 0.5.20`，它会同步 `desktop/token-usage-tauri` 的五份版本清单。
 2. 在 Actions 运行「发布 Token 用量助手」，版本号与 `main` 一致，填写更新说明，打开「立即发布」。流程需要批准两次环境：第一次构建并签名各平台安装包，第二次由同一个 `publish` 任务取回这些签名工件，依次对所有平台执行 COS 上传校验、官网发布和应用内更新，前一阶段全部成功才进入下一阶段。最后会打上 `v版本号` 的 tag 并创建 GitHub Release，附上各平台安装包，用于版本留档和备用下载；国内用户仍从官网和 COS 获取。若发版提交来自已合并的 PR，每次运行的结果会作为新评论回写到 PR。
    - `publish` 失败时选「Re-run failed jobs」，它会复用已签名的工件，已完成的步骤自动跳过。不要选「Re-run all jobs」：重新构建的安装包字节不同，同版本会被拒绝。
    - 更新说明会写进应用内更新清单，用户在更新提示里看到。同版本的清单发布后不能修改，写错只能发新版本。
