@@ -464,7 +464,7 @@ pub(crate) async fn collect_with_options(
         let source = user_home().ok_or("无法定位本地调用记录。")?;
         crate::local_adapters::collect(&source, &local)?
     };
-
+    let mut collected_hours = Vec::new();
     let batch_result = async {
         for batch in batches {
             let _ = std::fs::remove_file(&output);
@@ -477,7 +477,14 @@ pub(crate) async fn collect_with_options(
                     .iter()
                     .all(|c| matches!(c.as_str(), "codex" | "openclaw"));
             match run_tokscale_batch(executable, &output, &batch, deadline).await {
-                Ok(batch_rows) => rows.extend(batch_rows),
+                Ok(batch_rows) => {
+                    rows.extend(batch_rows);
+                    // 小时数据与日粒度同源同口径（同一批次、同一 --home / CODEX_HOME）；
+                    // hourly 暂无 --offline 参数，失败时静默降级，不阻断采集。
+                    if let Ok(hours) = run_hourly(executable, &batch, dir.path(), deadline).await {
+                        collected_hours.push(hours);
+                    }
+                }
                 // Only fall back to individual runs when a non-paired multi-source
                 // cold scan times out, bounded by the overall collect deadline.
                 Err(BatchError::Timeout) if batch.clients.len() > 1 && !paired => {
@@ -493,6 +500,11 @@ pub(crate) async fn collect_with_options(
                                 .await
                                 .map_err(BatchError::into_message)?,
                         );
+                        if let Ok(hours) =
+                            run_hourly(executable, &single, dir.path(), deadline).await
+                        {
+                            collected_hours.push(hours);
+                        }
                     }
                 }
                 Err(err) => return Err(err.into_message()),
@@ -517,10 +529,88 @@ pub(crate) async fn collect_with_options(
         }
         .into(),
         captured_at: model::now(),
+        hours: model::merge_hours(collected_hours),
         rows,
     };
     snapshot.validate()?;
     Ok(snapshot)
+}
+
+/// 小时粒度采集：tokscale `hourly --json`，仅最近 48 小时窗口。
+/// 与 graph 同一批次、同一 --home / CODEX_HOME、同一时区，保证口径一致；
+/// hourly 暂无 --offline 参数，任何失败都返回 Err 由调用方降级处理。
+async fn run_hourly(
+    executable: &Path,
+    batch: &Batch,
+    dir: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<model::HourRow>, String> {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err("小时数据采集超时。".into());
+    }
+    let wait = rem.min(Duration::from_secs(GROUP_TIMEOUT_SECS));
+    let native_clients = batch
+        .clients
+        .iter()
+        .map(|client| match client.as_str() {
+            "antigravity" => "antigravity,antigravity-cli,antigravity-extension",
+            id => id,
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = dir.join("hours.json");
+    let since = (model::today() - chrono::Duration::days(1)).to_string();
+    let until = model::today().to_string();
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args([
+            "hourly",
+            "--client",
+            &native_clients,
+            "--since",
+            &since,
+            "--until",
+            &until,
+            "--hide-zero",
+            "--no-spinner",
+            "--json",
+        ])
+        .env("TZ", "Asia/Shanghai")
+        .env(
+            "TOKSCALE_CODEX_MAX_DECODED_BYTES",
+            CODEX_MAX_DECODED_BYTES.to_string(),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    if let Some(codex_home) = &batch.codex_home {
+        command.env("CODEX_HOME", codex_home);
+    }
+    if let Some(home) = &batch.home {
+        command.arg("--home").arg(home);
+    }
+    // hourly 的 JSON 只写 stdout，重定向到临时文件避免大输出占用内存管道。
+    let file = std::fs::File::create(&output).map_err(|_| "无法写入小时数据。")?;
+    command.stdout(file);
+    let status = tokio::time::timeout(wait, command.status())
+        .await
+        .map_err(|_| "小时数据采集超时。")?
+        .map_err(|_| "无法运行内置采集器。")?;
+    if !status.success() {
+        return Err("小时数据采集未完成。".into());
+    }
+    let data = std::fs::read(&output).map_err(|_| "无法读取小时数据。")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&data).map_err(|_| "小时数据格式无效。".to_string())?;
+    let hours = model::hours_from_json(&value);
+    if hours.is_empty() {
+        return Err("小时数据为空。".into());
+    }
+    Ok(hours)
 }
 
 pub fn guard_snapshot(
@@ -557,6 +647,7 @@ mod tests {
             version: 1,
             collector: "tokscale@4.23.1".into(),
             captured_at: model::now(),
+            hours: Vec::new(),
             rows: clients
                 .iter()
                 .map(|c| Row {

@@ -837,6 +837,7 @@ mod tests {
             collector: "club-usage@1".into(),
             captured_at: model::now(),
             rows: actual,
+            hours: Vec::new(),
         };
         snapshot.validate().unwrap();
         assert_eq!(detect(home.path())["qoder"], "found");

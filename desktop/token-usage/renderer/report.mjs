@@ -1,7 +1,7 @@
 // 用量报表页。版式与环形图几何迁移自 Agent2API 的报表实现：
 // 手写 SVG、零图表库，满足 CSP script-src 'self'。
 // 纯函数（donutSlicePath/colorMap）可被 node --test 直接导入；DOM 绑定集中在 initReportControls。
-import { CLIENTS, FIELDS, todayISO, reportSummary } from "./analytics.mjs";
+import { CLIENTS, FIELDS, todayISO, reportSummary, hourlyReport } from "./analytics.mjs";
 import { dailyChart } from "./trends.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -334,6 +334,144 @@ function refreshTrend() {
   });
 }
 
+// 近 24 小时双轴折线（几何迁移自 Agent2API 报表 trend 版式）：
+// 左轴缓存占比（蓝线，0–100%），右轴 Token（琥珀线），横轴北京时间整点。
+const HOURLY_LEFT = 63;
+const HOURLY_RIGHT = 737;
+const HOURLY_TOP = 20;
+const HOURLY_BOTTOM = 183;
+export function hourlyChart(host, slots) {
+  const root = svg("svg", {
+    viewBox: "0 0 800 217",
+    role: "img",
+    "aria-label": "近 24 小时用量趋势",
+  });
+  host.replaceChildren(root);
+  const maxTokens = Math.max(1, ...slots.map((s) => s.tokens));
+  for (let i = 0; i <= 4; i++) {
+    const y = HOURLY_BOTTOM - (i * (HOURLY_BOTTOM - HOURLY_TOP)) / 4;
+    root.append(
+      svg("line", {
+        x1: HOURLY_LEFT,
+        x2: HOURLY_RIGHT,
+        y1: y,
+        y2: y,
+        stroke: "#dfe6e3",
+        "stroke-dasharray": "3 4",
+      }),
+      svg(
+        "text",
+        { x: HOURLY_LEFT - 8, y: y + 4, "text-anchor": "end", fill: "#53645f", "font-size": 12 },
+        `${i * 25}%`,
+      ),
+      svg(
+        "text",
+        { x: HOURLY_RIGHT + 8, y: y + 4, fill: "#53645f", "font-size": 12 },
+        format((maxTokens * i) / 4),
+      ),
+    );
+  }
+  const step = (HOURLY_RIGHT - HOURLY_LEFT) / (slots.length - 1);
+  const x = (i) => HOURLY_LEFT + i * step;
+  const tokenY = (tokens) => HOURLY_BOTTOM - ((HOURLY_BOTTOM - HOURLY_TOP) * tokens) / maxTokens;
+  const shareY = (share) => HOURLY_BOTTOM - (HOURLY_BOTTOM - HOURLY_TOP) * share;
+  // 横轴标签：0/6/12/18/23 五个整点
+  for (const i of [0, 6, 12, 18, 23]) {
+    root.append(
+      svg(
+        "text",
+        { x: x(i), y: HOURLY_BOTTOM + 22, "text-anchor": "middle", fill: "#53645f", "font-size": 12 },
+        slots[i].label,
+      ),
+    );
+  }
+  const points = (getter) =>
+    slots
+      .map((slot, i) => (getter(slot) === null ? null : `${x(i)},${getter(slot)}`))
+      .filter(Boolean)
+      .join(" ");
+  // 缓存占比折线：无用量的小时没有命中率，断线处理
+  const sharePoints = [];
+  slots.forEach((slot, i) => {
+    if (slot.cacheShare !== null) sharePoints.push(`${x(i)},${shareY(slot.cacheShare)}`);
+  });
+  if (sharePoints.length > 1)
+    root.append(
+      svg("polyline", {
+        points: sharePoints.join(" "),
+        fill: "none",
+        stroke: "#3576b7",
+        "stroke-width": 2,
+        "stroke-linejoin": "round",
+      }),
+    );
+  if (slots.some((s) => s.tokens > 0))
+    root.append(
+      svg("polyline", {
+        points: points((s) => tokenY(s.tokens)),
+        fill: "none",
+        stroke: "#ce7a26",
+        "stroke-width": 2,
+        "stroke-linejoin": "round",
+      }),
+    );
+  slots.forEach((slot, i) => {
+    const info = [
+      slot.label,
+      `${slot.tokens.toLocaleString()} Token`,
+      slot.cacheShare === null ? "" : `缓存占比 ${Math.round(slot.cacheShare * 100)}%`,
+      slot.clients.length ? `工具 ${slot.clients.join("、")}` : "",
+      slot.models.length ? `模型 ${slot.models.join("、")}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const hit = svg("circle", {
+      cx: x(i),
+      cy: HOURLY_BOTTOM,
+      r: 14,
+      fill: "transparent",
+    });
+    hit.setAttribute("aria-label", info);
+    hit.append(svg("title", {}, info));
+    root.append(hit);
+    if (slot.cacheShare !== null)
+      root.append(
+        svg("circle", { cx: x(i), cy: shareY(slot.cacheShare), r: 2.5, fill: "#3576b7" }),
+      );
+    if (slot.tokens)
+      root.append(
+        svg("circle", { cx: x(i), cy: tokenY(slot.tokens), r: 2.5, fill: "#ce7a26" }),
+      );
+  });
+}
+
+function renderHourly(current) {
+  const hourly = hourlyReport(current.snapshot?.hours);
+  $("report-hourly-empty").hidden = hourly.hasData;
+  if (!hourly.hasData) {
+    $("report-hourly").replaceChildren();
+    $("report-hourly-legend").replaceChildren();
+    return;
+  }
+  hourlyChart($("report-hourly"), hourly.slots);
+  $("report-hourly-legend").replaceChildren(
+    (() => {
+      const item = element("span");
+      const dot = element("i");
+      dot.style.backgroundColor = "#3576b7";
+      item.append(dot, document.createTextNode("缓存占比"));
+      return item;
+    })(),
+    (() => {
+      const item = element("span");
+      const dot = element("i");
+      dot.style.backgroundColor = "#ce7a26";
+      item.append(dot, document.createTextNode("Token"));
+      return item;
+    })(),
+  );
+}
+
 function setTrendModel(name) {
   state.trendModel = name;
   renderTable();
@@ -366,6 +504,7 @@ export function renderReport(current) {
   renderDonuts();
   renderTable();
   refreshTrend();
+  renderHourly(current);
   $("report-cache-rate").textContent =
     summary.cacheRatio === null
       ? "—"

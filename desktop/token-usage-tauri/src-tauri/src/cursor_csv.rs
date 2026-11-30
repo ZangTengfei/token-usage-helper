@@ -146,6 +146,7 @@ mod tests {
             collector: "club-usage@1".into(),
             captured_at: model::now(),
             rows: vec![],
+            hours: Vec::new(),
         }
     }
     #[test]

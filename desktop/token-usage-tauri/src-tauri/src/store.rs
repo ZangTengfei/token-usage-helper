@@ -604,6 +604,7 @@ impl Store {
                 collector: "club-usage@1".into(),
                 captured_at: model::now(),
                 rows: Vec::new(),
+                hours: Vec::new(),
             });
         let first = model::first();
         snapshot.rows.retain(|r| r.date >= first);

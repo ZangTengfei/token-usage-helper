@@ -7,6 +7,7 @@ export const FIELDS = [
   "cache_write",
   "reasoning",
 ];
+export const HOUR_RE = /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):00$/;
 export function todayISO(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",
@@ -66,6 +67,44 @@ export function normalizeLocalSnapshot(value, now = new Date()) {
   });
   if (rows.reduce((n, r) => n + tokenTotal(r), 0) > 1e12)
     throw new Error("用量超出当前统计范围。");
+  // 小时数据可选；条目校验与 Rust 侧 model.rs::HourRow 同口径（仅最近 48 小时）。
+  let hours;
+  if (value.hours !== undefined) {
+    if (!Array.isArray(value.hours) || value.hours.length > 48)
+      throw new Error("本机统计的小时数据无效。");
+    const yesterday = shiftDate(today, -1);
+    hours = value.hours.map((hour) => {
+      const day = hour?.hour?.slice(0, 10);
+      if (
+        !hour ||
+        typeof hour.hour !== "string" ||
+        !HOUR_RE.test(hour.hour) ||
+        day < yesterday ||
+        day > today ||
+        !Array.isArray(hour.clients) ||
+        hour.clients.length > 24 ||
+        !Array.isArray(hour.models) ||
+        hour.models.length > 24 ||
+        ![...hour.clients, ...hour.models].every(
+          (name) =>
+            typeof name === "string" &&
+            name.trim() &&
+            name.length <= 60,
+        )
+      )
+        throw new Error("本机统计的小时数据无效。");
+      const cleanHour = { hour: hour.hour, clients: hour.clients, models: hour.models };
+      for (const f of ["input", "output", "cache_read", "cache_write"]) {
+        if (!Number.isSafeInteger(hour[f]) || hour[f] < 0 || hour[f] > 1e12)
+          throw new Error("本机统计的小时数据无效。");
+        cleanHour[f] = hour[f];
+      }
+      return cleanHour;
+    });
+    const hourKeys = new Set();
+    if (hours.some((h) => hourKeys.has(h.hour) || !hourKeys.add(h.hour)))
+      throw new Error("本机统计的小时数据无效。");
+  }
   const captured = value.captured_at || now.toISOString();
   if (!Number.isFinite(Date.parse(captured)))
     throw new Error("本机统计时间不正确。");
@@ -74,6 +113,7 @@ export function normalizeLocalSnapshot(value, now = new Date()) {
     collector: value.collector || "tokscale@4.17.0",
     captured_at: captured,
     rows,
+    ...(hours && hours.length ? { hours } : {}),
   };
 }
 export function aggregate(rows, includeCache = true) {
@@ -224,8 +264,7 @@ export function modelBreakdown(rows, includeCache = true) {
 export function reportSummary(
   snapshot,
   { client = "all", range = 30, includeCache = true, now = new Date() } = {},
-) {
-  const count =
+) {  const count =
     range === "today"
       ? 1
       : [7, 30, 90].includes(Number(range))
@@ -246,6 +285,45 @@ export function reportSummary(
           (client === "all" || r.client === client),
       ),
       includeCache,
+    ),
+  };
+}
+
+// 近 24 小时趋势：把小时条目补零成最近 24 个北京时间整点序列。
+// tokens 口径 = 输入+输出+缓存读+缓存写（hourly 采集不含推理分项，图上注明）。
+// cacheShare 与总览「缓存占比」同口径；北京时间无夏令时，固定 +08:00 即可。
+export function hourlyReport(hours, now = new Date()) {
+  const map = new Map();
+  for (const item of Array.isArray(hours) ? hours : []) {
+    if (item && HOUR_RE.test(item.hour)) map.set(item.hour, item);
+  }
+  const anchor =
+    Math.floor((now.getTime() + 8 * 3600 * 1000) / 3_600_000) * 3_600_000;
+  const key = (pseudoUtc) =>
+    new Date(pseudoUtc).toISOString().slice(0, 13).replace("T", " ") + ":00";
+  const slots = [];
+  for (let i = 23; i >= 0; i--) {
+    const hour = key(anchor - i * 3_600_000);
+    const item = map.get(hour);
+    const tokens = item
+      ? item.input + item.output + item.cache_read + item.cache_write
+      : 0;
+    slots.push({
+      hour,
+      label: hour.slice(11, 13) + ":00",
+      tokens,
+      cacheShare:
+        item && tokens
+          ? (item.cache_read + item.cache_write) / tokens
+          : null,
+      clients: item ? item.clients : [],
+      models: item ? item.models : [],
+    });
+  }
+  return {
+    slots,
+    hasData: [...map.values()].some(
+      (item) => item.input + item.output + item.cache_read + item.cache_write > 0,
     ),
   };
 }

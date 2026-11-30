@@ -45,6 +45,19 @@ const snapshot = {
   collector: "tokscale@4.20.1",
   captured_at: new Date().toISOString(),
   rows,
+  hours: [0, 1, 3].map((hoursAgo) => {
+    const ms = Date.now() - hoursAgo * 3_600_000;
+    const beijing = new Date(ms + 8 * 3600 * 1000).toISOString();
+    return {
+      hour: beijing.slice(0, 13).replace("T", " ") + ":00",
+      clients: hoursAgo === 1 ? ["codex", "workbuddy"] : ["codex"],
+      models: ["codex-fixture"],
+      input: 500_000 - hoursAgo * 100_000,
+      output: 20_000,
+      cache_read: 900_000,
+      cache_write: 5_000,
+    };
+  }),
 };
 const profile = await mkdtemp(join(tmpdir(), "club-usage-ui-"));
 await writeFile(
@@ -220,6 +233,10 @@ try {
   const reportToday = reportSummary(snapshot, { range: "today", includeCache: true });
   assert.equal(await page.locator("#report-total").innerText(), compact(reportToday.total));
   assert.equal(await page.locator("#report-total-note").innerText(), "今日累计");
+  // 近 24 小时板块：fixture 带 3 个小时条目，渲染双轴折线
+  assert.equal(await page.locator("#report-hourly-empty").isVisible(), false);
+  assert.equal(await page.locator("#report-hourly svg polyline").count(), 2);
+  assert.equal(await page.locator("#report-hourly-legend span").count(), 2);
   await page.screenshot({ path: join(output, "05-report.png"), fullPage: true });
   await page.locator("nav button[data-view=sources]").click();
   assert.equal(await page.locator("#sources-list input").count(), sourceCount);

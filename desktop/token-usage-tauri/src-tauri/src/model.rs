@@ -66,6 +66,43 @@ impl Row {
             .all(|n| *n <= 1_000_000_000_000)
     }
 }
+/// 小时粒度用量（仅最近 48 小时，供报表页「近 24 小时」趋势）。
+/// tokscale `hourly --json` 不含推理分项，这里保持原样、不杜撰。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HourRow {
+    pub hour: String,
+    pub clients: Vec<String>,
+    pub models: Vec<String>,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+impl HourRow {
+    fn valid(&self) -> bool {
+        let date = self.hour.get(..10).unwrap_or("");
+        let time = self.hour.get(11..).unwrap_or("");
+        let window_start = (today() - Duration::days(1)).to_string();
+        let window_end = today().to_string();
+        NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|d| d.to_string() == date)
+            && date >= window_start.as_str()
+            && date <= window_end.as_str()
+            && time.len() == 5
+            && time.ends_with(":00")
+            && time[..2].parse::<u8>().map(|h| h < 24).unwrap_or(false)
+            && self.clients.len() <= 24
+            && self.models.len() <= 24
+            && self
+                .clients
+                .iter()
+                .chain(&self.models)
+                .all(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 60)
+            && [self.input, self.output, self.cache_read, self.cache_write]
+                .iter()
+                .all(|n| *n <= 1_000_000_000_000)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -73,6 +110,8 @@ pub struct Snapshot {
     pub collector: String,
     pub captured_at: String,
     pub rows: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hours: Vec<HourRow>,
 }
 impl Snapshot {
     pub fn validate(&self) -> Result<(), String> {
@@ -86,6 +125,7 @@ impl Snapshot {
             ]
             .contains(&self.collector.as_str())
             || self.rows.len() > 5000
+            || self.hours.len() > 48
             || chrono::DateTime::parse_from_rfc3339(&self.captured_at).is_err()
         {
             return Err("本机统计格式无效，请重新读取。".into());
@@ -102,8 +142,101 @@ impl Snapshot {
         if total > 1_000_000_000_000 {
             return Err("Token 数量超出内测限制。".into());
         }
+        let mut hour_keys = BTreeSet::new();
+        for hour in &self.hours {
+            if !hour.valid() || !hour_keys.insert(hour.hour.clone()) {
+                return Err("本机统计的小时数据无效。".into());
+            }
+        }
         Ok(())
     }
+}
+
+/// 解析 tokscale `hourly --json` 输出（camelCase），仅保留最近 48 小时窗口、
+/// 同一小时合并 clients/models 并累加数值。
+pub fn hours_from_json(value: &Value) -> Vec<HourRow> {
+    let start = (today() - Duration::days(1)).to_string();
+    let end = today().to_string();
+    let mut merged: BTreeMap<String, HourRow> = BTreeMap::new();
+    for entry in value["entries"].as_array().unwrap_or(&Vec::new()) {
+        let hour = entry["hour"].as_str().unwrap_or("").to_string();
+        let date = hour.get(..10).unwrap_or("");
+        if !(date >= start.as_str() && date <= end.as_str()) {
+            continue;
+        }
+        let item = merged.entry(hour.clone()).or_insert_with(|| HourRow {
+            hour: hour.clone(),
+            clients: Vec::new(),
+            models: Vec::new(),
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+        });
+        for key in ["clients", "models"] {
+            let target = if key == "clients" {
+                &mut item.clients
+            } else {
+                &mut item.models
+            };
+            for name in entry[key].as_array().unwrap_or(&Vec::new()) {
+                let name = name.as_str().unwrap_or("").trim().to_string();
+                if !name.is_empty() && !target.contains(&name) {
+                    target.push(name);
+                }
+            }
+        }
+        item.input = item.input.saturating_add(entry["input"].as_u64().unwrap_or(0));
+        item.output = item.output.saturating_add(entry["output"].as_u64().unwrap_or(0));
+        item.cache_read = item
+            .cache_read
+            .saturating_add(entry["cacheRead"].as_u64().unwrap_or(0));
+        item.cache_write = item
+            .cache_write
+            .saturating_add(entry["cacheWrite"].as_u64().unwrap_or(0));
+    }
+    let hours: Vec<HourRow> = merged.into_values().collect();
+    if hours.iter().any(|h| !h.valid()) {
+        return Vec::new();
+    }
+    hours
+}
+
+/// 跨采集组合并小时条目（regular 与 workbuddy 组可能在同一小时都有用量）。
+pub fn merge_hours(groups: Vec<Vec<HourRow>>) -> Vec<HourRow> {
+    let mut merged: BTreeMap<String, HourRow> = BTreeMap::new();
+    for group in groups {
+        for hour in group {
+            let item = merged.entry(hour.hour.clone()).or_insert_with(|| HourRow {
+                hour: hour.hour.clone(),
+                clients: Vec::new(),
+                models: Vec::new(),
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            for (target, source) in [
+                (&mut item.clients, &hour.clients),
+                (&mut item.models, &hour.models),
+            ] {
+                for name in source {
+                    if !target.contains(name) {
+                        target.push(name.clone());
+                    }
+                }
+            }
+            item.input = item.input.saturating_add(hour.input);
+            item.output = item.output.saturating_add(hour.output);
+            item.cache_read = item.cache_read.saturating_add(hour.cache_read);
+            item.cache_write = item.cache_write.saturating_add(hour.cache_write);
+        }
+    }
+    let hours: Vec<HourRow> = merged.into_values().collect();
+    if hours.iter().any(|h| !h.valid()) {
+        return Vec::new();
+    }
+    hours
 }
 
 pub fn normalize_graph(graph: Value) -> Result<Snapshot, String> {
@@ -165,6 +298,7 @@ pub fn normalize_graph(graph: Value) -> Result<Snapshot, String> {
         collector: "tokscale@4.23.1".into(),
         captured_at: now(),
         rows: merged.into_values().collect(),
+        hours: Vec::new(),
     };
     snapshot.validate()?;
     Ok(snapshot)
@@ -234,6 +368,115 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn hourly_entry(hour: &str, input: u64, cache_read: u64) -> Value {
+        json!({
+            "hour": hour,
+            "clients": ["codex", "claude"],
+            "models": ["gpt-test", "opus-test"],
+            "input": input,
+            "output": 30,
+            "cacheRead": cache_read,
+            "cacheWrite": 5,
+            "messageCount": 10,
+            "turnCount": 2,
+            "cost": 0.5
+        })
+    }
+    #[test]
+    fn hours_from_json_parses_camelcase_and_merges_slots() {
+        let today_hour = format!("{} 09:00", today());
+        let yesterday_hour = format!("{} 08:00", (today() - Duration::days(1)));
+        let old = format!("{} 07:00", (today() - Duration::days(2)));
+        let value = json!({"entries": [
+            hourly_entry(&today_hour, 100, 20),
+            hourly_entry(&yesterday_hour, 50, 10),
+            hourly_entry(&today_hour, 40, 5),
+            hourly_entry(&old, 999, 999),
+        ]});
+        let hours = hours_from_json(&value);
+        assert_eq!(hours.len(), 2);
+        assert_eq!(hours[0].hour, yesterday_hour);
+        assert_eq!(hours[1].hour, today_hour);
+        assert_eq!(hours[1].input, 140);
+        assert_eq!(hours[1].cache_read, 25);
+        assert_eq!(hours[1].clients.len(), 2);
+        // camelCase 之外的字段（cost 等）被忽略；序列化时 snake_case 往返
+        let snapshot = Snapshot {
+            version: 1,
+            collector: "tokscale@4.23.1".into(),
+            captured_at: now(),
+            rows: vec![],
+            hours,
+        };
+        snapshot.validate().unwrap();
+        let text = serde_json::to_string(&snapshot).unwrap();
+        assert!(text.contains("cache_read"));
+        assert!(!text.contains("cacheRead"));
+        let back: Snapshot = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.hours[1].cache_read, 25);
+    }
+    #[test]
+    fn merge_hours_merges_slots_across_collector_groups() {
+        let hour = format!("{} 09:00", today());
+        let regular = hours_from_json(&json!({"entries": [hourly_entry(&hour, 100, 20)]}));
+        let mut workbuddy_entry = hourly_entry(&hour, 200, 5);
+        workbuddy_entry["clients"] = json!(["workbuddy"]);
+        let staged = hours_from_json(&json!({"entries": [workbuddy_entry]}));
+        let merged = merge_hours(vec![regular, staged]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].input, 300);
+        assert_eq!(
+            merged[0].clients,
+            vec!["codex".to_string(), "claude".to_string(), "workbuddy".to_string()]
+        );
+        // 数值溢出整组降级为空
+        let big = hours_from_json(&json!({"entries": [hourly_entry(&hour, 1_000_000_000_000u64, 0)]}));
+        assert!(merge_hours(vec![big.clone(), big]).is_empty());
+    }
+    #[test]
+    fn hours_from_json_rejects_invalid_rows() {
+        let bad = json!({"entries": [{"hour": "not-a-hour", "clients": [], "models": [], "input": 1, "output": 0, "cacheRead": 0, "cacheWrite": 0}]});
+        assert!(hours_from_json(&bad).is_empty());
+        let overflow = json!({"entries": [{"hour": format!("{} 10:00", today()), "clients": [], "models": [], "input": 1_000_000_000_001u64, "output": 0, "cacheRead": 0, "cacheWrite": 0}]});
+        assert!(hours_from_json(&overflow).is_empty());
+    }
+    #[test]
+    fn snapshot_hours_are_optional_but_validated() {
+        let make = |hours: Vec<Value>| Snapshot {
+            version: 1,
+            collector: "tokscale@4.23.1".into(),
+            captured_at: now(),
+            rows: vec![],
+            hours: hours
+                .into_iter()
+                .map(|v| serde_json::from_value::<HourRow>(serde_json::json!({
+                    "hour": v["hour"], "clients": v["clients"], "models": v["models"],
+                    "input": v["input"], "output": v["output"],
+                    "cache_read": v["cacheRead"], "cache_write": v["cacheWrite"],
+                })).unwrap())
+                .collect(),
+        };
+        // 旧快照无 hours 字段照常通过
+        serde_json::from_value::<Snapshot>(json!({
+            "version":1,"collector":"tokscale@4.23.1","captured_at":now(),"rows":[]
+        })).unwrap().validate().unwrap();
+        make(vec![hourly_entry(&format!("{} 09:00", today()), 1, 1)])
+            .validate()
+            .unwrap();
+        // 重复 hour 拒绝
+        let dup = make(vec![
+            hourly_entry(&format!("{} 09:00", today()), 1, 1),
+            hourly_entry(&format!("{} 09:00", today()), 2, 2),
+        ]);
+        assert!(dup.validate().is_err());
+        // 上一窗口之外（三天前）拒绝
+        let stale = make(vec![hourly_entry(
+            &format!("{} 09:00", (today() - Duration::days(3))),
+            1,
+            1,
+        )]);
+        assert!(stale.validate().is_err());
+    }
     fn graph(client: &str) -> Value {
         json!({"meta":{"version":"4.23.1"},"contributions":[{"date":today().to_string(),"clients":[{"client":client,"modelId":"model","tokens":{"input":100,"output":30,"cacheRead":20,"cacheWrite":0,"reasoning":5},"prompt":"PRIVATE"}]}]})
     }

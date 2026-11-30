@@ -156,6 +156,137 @@ export function dateWindow(now = new Date()) {
   first.setUTCDate(first.getUTCDate() - 89);
   return { since: first.toISOString().slice(0, 10), until };
 }
+// tokscale `hourly --json` 的小时条目：只保留最近 48 小时（北京时间）窗口、
+// 同一小时合并 clients/models 并累加数值；字段转 snake_case 与 rows 一致。
+// CLI 输出不含推理分项，此处保持原样不杜撰。无效输入一律返回空数组（降级）。
+export function normalizeHours(value, now = new Date()) {
+  const format = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const start = new Date(`${format.format(now)}T00:00:00Z`);
+  start.setUTCDate(start.getUTCDate() - 1);
+  const days = new Set([
+    start.toISOString().slice(0, 10),
+    format.format(now),
+  ]);
+  const merged = new Map();
+  for (const entry of Array.isArray(value?.entries) ? value.entries : []) {
+    const hour = typeof entry?.hour === "string" ? entry.hour : "";
+    if (!/^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):00$/.test(hour)) continue;
+    if (!days.has(hour.slice(0, 10))) continue;
+    const item = merged.get(hour) || { hour, clients: [], models: [], input: 0, output: 0, cache_read: 0, cache_write: 0 };
+    for (const key of ["clients", "models"]) {
+      for (const name of Array.isArray(entry[key]) ? entry[key] : []) {
+        if (typeof name === "string" && name.trim() && !item[key].includes(name.trim()))
+          item[key].push(name.trim().slice(0, 60));
+      }
+      if (item[key].length > 24) return [];
+    }
+    const amount = (field, source) => {
+      const n = entry[source];
+      if (!Number.isSafeInteger(n) || n < 0 || n > 1e12) return false;
+      item[field] += n;
+      return true;
+    };
+    if (
+      !amount("input", "input") ||
+      !amount("output", "output") ||
+      !amount("cache_read", "cacheRead") ||
+      !amount("cache_write", "cacheWrite")
+    )
+      return [];
+    merged.set(hour, item);
+  }
+  const hours = [...merged.values()].sort((a, b) => (a.hour < b.hour ? -1 : 1));
+  return hours.length <= 48 ? hours : [];
+}
+// 跨采集组合并小时条目（regular 与 workbuddy 组可能在同一小时都有用量）。
+export function mergeHours(groups) {
+  const merged = new Map();
+  for (const group of Array.isArray(groups) ? groups : []) {
+    for (const hour of Array.isArray(group) ? group : []) {
+      const item = merged.get(hour.hour) || {
+        hour: hour.hour,
+        clients: [],
+        models: [],
+        input: 0,
+        output: 0,
+        cache_read: 0,
+        cache_write: 0,
+      };
+      for (const key of ["clients", "models"]) {
+        for (const name of hour[key] || []) {
+          if (!item[key].includes(name)) item[key].push(name);
+        }
+        if (item[key].length > 24) return [];
+      }
+      for (const field of ["input", "output", "cache_read", "cache_write"]) {
+        item[field] += hour[field] || 0;
+        if (item[field] > 1e12) return [];
+      }
+      merged.set(hour.hour, item);
+    }
+  }
+  const hours = [...merged.values()].sort((a, b) => (a.hour < b.hour ? -1 : 1));
+  return hours.length <= 48 ? hours : [];
+}
+async function runHourly(executable, group, directory, windowsNpx) {
+  const { since, until } = dateWindow();
+  const args = [
+    ...(executable ? [] : ["--yes", COLLECTOR]),
+    "hourly",
+    "--client",
+    group.clients
+      .flatMap((client) => (client === "antigravity" ? antigravityClients : [client]))
+      .join(","),
+    "--since",
+    since,
+    "--until",
+    until,
+    "--hide-zero",
+    "--no-spinner",
+    "--json",
+  ];
+  if (group.home) args.push("--home", group.home);
+  const child = spawn(
+    executable ||
+      (process.platform === "win32" ? process.execPath : "npx"),
+    !executable && process.platform === "win32"
+      ? [windowsNpx, ...args]
+      : args,
+    {
+      env: {
+        ...process.env,
+        TZ: "Asia/Shanghai",
+        TOKSCALE_CODEX_MAX_DECODED_BYTES: CODEX_MAX_DECODED_BYTES,
+        ...(group.codexHome ? { CODEX_HOME: group.codexHome } : {}),
+      },
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    },
+  );
+  let stdout = "";
+  child.stdout.on("data", (data) => {
+    stdout = (stdout + data.toString()).slice(-2_000_000);
+  });
+  const code = await new Promise((accept) => {
+    const timer = setTimeout(() => child.kill(), 180_000);
+    child.on("error", () => accept(-1));
+    child.on("close", (value) => {
+      clearTimeout(timer);
+      accept(value ?? -1);
+    });
+  });
+  if (code !== 0 || !stdout) return [];
+  try {
+    return normalizeHours(JSON.parse(stdout));
+  } catch {
+    return [];
+  }
+}
 export function normalizeGraph(graph, now = new Date()) {
   if (graph?.meta?.version !== "4.23.1" || !Array.isArray(graph.contributions))
     throw new Error("采集器格式已改变，请更新社区助手。");
@@ -1212,6 +1343,7 @@ export async function collect(
 
     const local = clients.filter((client) => LOCAL_CLIENTS.includes(client));
     const rows = [];
+    const collectedHours = [];
     let provenance = COLLECTOR;
     if (local.length) {
       remainingMs();
@@ -1340,15 +1472,22 @@ export async function collect(
     for (const batch of batches) {
       try {
         rows.push(...(await runBatch(batch)));
+        // 小时数据与日粒度同源同口径（同批次 client、同 --home / CODEX_HOME）；失败静默降级为空。
+        collectedHours.push(
+          ...(await runHourly(executable, batch, directory, windowsNpx)),
+        );
       } catch (err) {
         const paired =
           batch.clients.every((c) => c === "claude" || c === "opencode") ||
           batch.clients.every((c) => c === "codex" || c === "openclaw");
         if (err?.timedOut && batch.clients.length > 1 && !paired) {
-          for (const client of batch.clients)
-            rows.push(
-              ...(await runBatch({ clients: [client], home: batch.home })),
+          for (const client of batch.clients) {
+            const single = { clients: [client], home: batch.home };
+            rows.push(...(await runBatch(single)));
+            collectedHours.push(
+              ...(await runHourly(executable, single, directory, windowsNpx)),
             );
+          }
         } else {
           throw err;
         }
@@ -1361,12 +1500,14 @@ export async function collect(
         a.client.localeCompare(b.client) ||
         a.model.localeCompare(b.model),
     );
-    return {
+    const snapshot = {
       version: 1,
       collector: provenance,
       captured_at: new Date().toISOString(),
       rows,
     };
+    if (collectedHours.length) snapshot.hours = mergeHours([collectedHours]);
+    return snapshot;
   } finally {
     if (persistentCodexStage) {
       await cleanupCodexLinks(persistentCodexStage).catch(() => {});
