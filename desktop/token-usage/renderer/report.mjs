@@ -1,7 +1,7 @@
 // 用量报表页。版式与环形图几何迁移自 Agent2API 的报表实现：
 // 手写 SVG、零图表库，满足 CSP script-src 'self'。
 // 纯函数（donutSlicePath/colorMap）可被 node --test 直接导入；DOM 绑定集中在 initReportControls。
-import { CLIENTS, FIELDS, todayISO, reportSummary, hourlyReport } from "./analytics.mjs";
+import { CLIENTS, FIELDS, todayISO, reportSummary, hourlyReport, heatCells, dashboard } from "./analytics.mjs";
 import { dailyChart } from "./trends.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -445,6 +445,57 @@ export function hourlyChart(host, slots) {
   });
 }
 
+// 活跃热力图：与总览页同一份样式类与 level 分档；固定 90 天窗口、不随报表
+// 档位变化（Agent2API 的热力图也固定 365 天），但跟随工具筛选与缓存口径。
+// 365 天版需要更长的数据留存，本项目快照只有 90 天，按用户拍板直接用 90 天窗口。
+function renderHeatmap(current) {
+  const days = dashboard(current.snapshot, {
+    client: state.client,
+    range: 90,
+    includeCache: state.includeCache,
+  }).days;
+  const cells = heatCells(days),
+    weeks = cells.length / 7,
+    grid = $("report-heat"),
+    months = $("report-heat-months");
+  grid.replaceChildren();
+  months.replaceChildren();
+  grid.style.gridTemplateColumns = `repeat(${weeks},minmax(0,1fr))`;
+  months.style.gridTemplateColumns = `repeat(${weeks},minmax(0,1fr))`;
+  let month = "";
+  for (let w = 0; w < weeks; w++) {
+    const first = cells.slice(w * 7, w * 7 + 7).find(Boolean);
+    const next = first?.date.slice(0, 7) || "";
+    months.append(
+      element("span", next !== month ? `${Number(next.slice(5))}月` : ""),
+    );
+    month = next;
+  }
+  grid.replaceChildren();
+  for (const d of cells) {
+    if (!d) {
+      const blank = element("span", undefined, "heat-blank");
+      blank.setAttribute("aria-hidden", "true");
+      grid.append(blank);
+      continue;
+    }
+    const cell = element(
+      "button",
+      undefined,
+      d.level === -1 ? "unknown" : d.level === 0 ? "zero" : `level-${d.level}`,
+    );
+    cell.type = "button";
+    cell.disabled = true;
+    cell.tabIndex = -1;
+    cell.dataset.date = d.date;
+    const description = `${d.date}，${d.known ? exact(d.total) + " Token" : "未发现记录"}`;
+    cell.title = description;
+    cell.setAttribute("aria-label", description);
+    grid.append(cell);
+  }
+  $("report-heat-subtitle").textContent = `${summary.start} — ${summary.today} · 北京时间`;
+}
+
 function renderHourly(current) {
   const hourly = hourlyReport(current.snapshot?.hours);
   $("report-hourly-empty").hidden = hourly.hasData;
@@ -502,6 +553,7 @@ export function renderReport(current) {
   colors = colorMap(summary.models);
   renderCards(current);
   renderDonuts();
+  renderHeatmap(current);
   renderTable();
   refreshTrend();
   renderHourly(current);

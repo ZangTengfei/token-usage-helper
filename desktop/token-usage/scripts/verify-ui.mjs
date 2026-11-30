@@ -237,6 +237,10 @@ try {
   assert.equal(await page.locator("#report-hourly-empty").isVisible(), false);
   assert.equal(await page.locator("#report-hourly svg polyline").count(), 2);
   assert.equal(await page.locator("#report-hourly-legend span").count(), 2);
+  // 活跃热力图：90 天格子 + 月份标签行
+  assert.equal(await page.locator("#report-heat button").count(), 90);
+  assert.equal(await page.locator("#report-heat .unknown").count(), 8);
+  assert.ok(await page.locator("#report-heat-months span").count() >= 3);
   await page.screenshot({ path: join(output, "05-report.png"), fullPage: true });
   await page.locator("nav button[data-view=sources]").click();
   assert.equal(await page.locator("#sources-list input").count(), sourceCount);

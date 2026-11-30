@@ -365,6 +365,34 @@
           </section>
           <section class="panel">
             <div class="section-heading">
+              <h2>活跃热力图</h2>
+              <span id="report-heat-subtitle" class="muted"></span>
+            </div>
+            <div class="calendar-section">
+              <div id="report-heat-months" class="months" aria-hidden="true"></div>
+              <div class="calendar-row">
+                <div class="weekdays" aria-hidden="true">
+                  <span>一</span><span>二</span><span>三</span><span>四</span
+                  ><span>五</span><span>六</span><span>日</span>
+                </div>
+                <div
+                  id="report-heat"
+                  class="heatmap"
+                  role="group"
+                  aria-label="每日 Token 热力图（近 90 天）"
+                ></div>
+              </div>
+              <div class="legend">
+                <span>少</span><i class="level-1"></i><i class="level-2"></i
+                ><i class="level-3"></i><i class="level-4"></i
+                ><i class="level-5"></i><span>多</span><i class="zero"></i
+                ><span>记录为 0</span><i class="unknown"></i
+                ><span>未发现记录</span>
+              </div>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="section-heading">
               <h2>近 24 小时</h2>
               <span class="muted">北京时间整点 · 小时 Token 不含推理分项</span>
             </div>
