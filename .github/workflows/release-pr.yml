@@ -15,7 +15,6 @@ jobs:
     timeout-minutes: 10
     env:
       BRANCH: chore/release-next
-      RELEASE_PR_BODY: ${{ runner.temp }}/release-pr.md
     steps:
       # The default token cannot start the required checks on a pull request it opens, so the
       # branch is pushed and the pull request opened with a maintainer-provided token.
@@ -28,7 +27,7 @@ jobs:
           node-version: '24'
       - name: 推算下一个版本号
         id: next
-        run: node scripts/desktop-release/next-version.mjs
+        run: RELEASE_PR_BODY="$RUNNER_TEMP/release-pr.md" node scripts/desktop-release/next-version.mjs
       - name: 创建或更新升版 PR
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
@@ -52,7 +51,7 @@ jobs:
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "$title"
           git push --force origin "$BRANCH"
           if [ -n "$open" ]; then
-            gh pr edit "$open" --title "$title" --body-file "$RELEASE_PR_BODY"
+            gh pr edit "$open" --title "$title" --body-file "$RUNNER_TEMP/release-pr.md"
           else
-            gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$RELEASE_PR_BODY"
+            gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/release-pr.md"
           fi
