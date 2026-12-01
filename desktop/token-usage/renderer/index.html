@@ -422,9 +422,12 @@
           </section>
           <section class="panel">
             <h2>缓存占比</h2>
-            <div class="cache-stat report-cache-stat">
-              <span>缓存读取 + 写入 / 总 Token</span
-              ><strong id="report-cache-rate">—</strong>
+            <div class="report-cache-layout">
+              <div class="cache-stat report-cache-stat">
+                <span>缓存读取 + 写入 / 总 Token</span
+                ><strong id="report-cache-rate">—</strong>
+              </div>
+              <div id="report-cache-sparkline" class="sparkline"></div>
             </div>
             <p class="hint">
               与总览页「缓存占比」同口径；部分工具不提供缓存分项时无法计算。

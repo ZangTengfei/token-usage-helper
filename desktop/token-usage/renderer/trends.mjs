@@ -80,8 +80,17 @@ function legend(host, names) {
     }),
   );
 }
+// 柱顶标注三级降级（Agent2API 报表 trend 同款语义）：
+// 柱多且窄时横排放不下——先换竖排，再挤就只标峰值。
+export function valueLabelMode(dayCount) {
+  if (!(dayCount > 0)) return "none";
+  if (dayCount <= 12) return "inline";
+  if (dayCount <= 30) return "vertical";
+  return "peak";
+}
+
 // 堆叠柱状图。options 可省略（总览页用法）；报表页通过 options 传宿主容器、
-// 按名取色与单模型筛选。selectDay 不传时柱子只作展示、不可点。
+// 按名取色、单模型筛选与柱顶标注（valueLabels）。selectDay 不传时柱子只作展示、不可点。
 export function dailyChart(report, dimension, selectDay, options = {}) {
   const host =
     typeof options.host === "string"
@@ -135,6 +144,12 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
   const max = Math.max(...perDay.map((v) => v.reduce((a, b) => a + b, 0)));
   axis(root, max);
   const step = (right - left) / report.days.length;
+  const labelMode = options.valueLabels ? valueLabelMode(report.days.length) : "none";
+  const sums = perDay.map((v) => v.reduce((a, b) => a + b, 0));
+  const peakIndex = sums.reduce(
+    (best, sum, i) => (sum > (sums[best] || 0) ? i : best),
+    0,
+  );
   report.days.forEach((day, i) => {
     const values = perDay[i];
     const x = left + (i + 0.5) * step;
@@ -173,6 +188,43 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
         }),
       );
     });
+    // 柱顶标注：横排/竖排/只标峰值（三级降级），零值柱不标。
+    const sum = sums[i];
+    if (labelMode !== "none" && sum > 0) {
+      const text = short.format(sum);
+      if (labelMode === "inline" || (labelMode === "peak" && i === peakIndex)) {
+        group.append(
+          svg(
+            "text",
+            {
+              x,
+              y: y - 4,
+              "text-anchor": "middle",
+              fill: "#53645f",
+              "font-size": 11,
+              class: "trend-value-label",
+            },
+            text,
+          ),
+        );
+      } else if (labelMode === "vertical") {
+        group.append(
+          svg(
+            "text",
+            {
+              x,
+              y: y - 4,
+              "text-anchor": "middle",
+              fill: "#53645f",
+              "font-size": 10,
+              class: "trend-value-label",
+              transform: `rotate(-90 ${x} ${y - 4})`,
+            },
+            text,
+          ),
+        );
+      }
+    }
     if (selectDay) {
       group.onclick = () => selectDay(day.date);
       group.onkeydown = (e) => {

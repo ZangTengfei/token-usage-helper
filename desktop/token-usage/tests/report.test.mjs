@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { donutSlicePath, donutSlices, colorMap } from "../renderer/report.mjs";
+import {
+  donutSlicePath,
+  donutSlices,
+  colorMap,
+  pointLabelIndexes,
+} from "../renderer/report.mjs";
+import { valueLabelMode } from "../renderer/trends.mjs";
 
 const CX = 110;
 const CY = 110;
@@ -102,4 +108,38 @@ test("donutSlices returns nothing for empty or zero-token input", () => {
   assert.deepEqual(donutSlices([]).slices, []);
   assert.deepEqual(donutSlices([{ name: "a", tokens: 0 }]).slices, []);
   assert.deepEqual(donutSlices(null).slices, []);
+});
+
+test("pointLabelIndexes thins dense series but always keeps first and last data points", () => {
+  const slots = Array.from({ length: 24 }, (_, i) => ({ tokens: i % 2 ? 100 : 0 }));
+  const indexes = pointLabelIndexes(slots, 640);
+  assert.equal(indexes[0], 1);
+  assert.equal(indexes.at(-1), 23);
+  assert.ok(indexes.length <= 9);
+  // 全部为零时不产生任何标注
+  assert.deepEqual(
+    pointLabelIndexes(Array.from({ length: 24 }, () => ({ tokens: 0 })), 640),
+    [],
+  );
+  // 稀松序列逐步长 1 全标
+  const small = [{ tokens: 1 }, { tokens: 2 }, { tokens: 3 }];
+  assert.deepEqual(pointLabelIndexes(small, 640), [0, 1, 2]);
+});
+
+test("valueLabelMode degrades inline to vertical to peak as days grow", () => {
+  assert.equal(valueLabelMode(0), "none");
+  assert.equal(valueLabelMode(1), "inline");
+  assert.equal(valueLabelMode(12), "inline");
+  assert.equal(valueLabelMode(13), "vertical");
+  assert.equal(valueLabelMode(30), "vertical");
+  assert.equal(valueLabelMode(31), "peak");
+  assert.equal(valueLabelMode(90), "peak");
+});
+
+test("pointLabelIndexes drops labels that would collide in pixels, keeping endpoints", () => {
+  // 数据集中在 20/22/23 三个相邻整点：23 为末点必标，挤掉过近的 22
+  const slots = Array.from({ length: 24 }, (_, i) => ({
+    tokens: [20, 22, 23].includes(i) ? 100 : 0,
+  }));
+  assert.deepEqual(pointLabelIndexes(slots, 640), [20, 23]);
 });

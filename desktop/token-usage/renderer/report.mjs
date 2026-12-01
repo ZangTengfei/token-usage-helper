@@ -142,6 +142,13 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
   });
   let angle = 0;
   const legend = element("div", undefined, "donut-legend");
+  // hover 高亮（recharts 同款：悬停项保持原色、其余变暗），扇区与图例联动。
+  const sliceNodes = new Map();
+  const highlight = (name) => {
+    for (const [key, node] of sliceNodes)
+      node.setAttribute("fill-opacity", !name || key === name ? "1" : "0.28");
+  };
+  const highlightReset = () => highlight("");
   for (const row of legendRows) {
     const share = row.tokens / total;
     const item = element(
@@ -158,6 +165,8 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
     tokens.title = `${exact(row.tokens)} Token`;
     item.append(dot, name, tokens, element("small", percent(share)));
     if (clickable) item.onclick = () => clickable(row.name);
+    item.onmouseenter = () => highlight(row.name);
+    item.onmouseleave = highlightReset;
     legend.append(item);
   }
   for (const slice of slices) {
@@ -172,6 +181,8 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
       d: donutSlicePath(cx, cy, outerR, innerR, start, end),
       fill,
       "fill-rule": "evenodd",
+      stroke: "#ffffff",
+      "stroke-width": 1.5,
     });
     path.append(
       svg(
@@ -180,6 +191,12 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
         `${display(slice.name)} · ${exact(slice.tokens)} Token（${percent(slice.share)}）`,
       ),
     );
+    // 「其他」聚合扇区在图例中没有对应行，不参与 hover 联动。
+    if (!slice.other) {
+      sliceNodes.set(slice.name, path);
+      path.onmouseenter = () => highlight(slice.name);
+      path.onmouseleave = highlightReset;
+    }
     chart.append(path);
     if (slice.share >= LABEL_MIN) {
       const mid = ((start + end) / 2 - 90) * (Math.PI / 180);
@@ -331,6 +348,7 @@ function refreshTrend() {
     legendHost: "report-trend-legend",
     colorFor: (name) => colors.get(name),
     filter: state.trendModel,
+    valueLabels: true,
   });
 }
 
@@ -340,6 +358,46 @@ const HOURLY_LEFT = 63;
 const HOURLY_RIGHT = 737;
 const HOURLY_TOP = 20;
 const HOURLY_BOTTOM = 183;
+
+// 点标注抽稀：24 个整点全标会连成一片数字，按容器宽度取步长；
+// 首末两个有数据的点无论如何都标（Agent2API renderPointLabel 同款语义）。
+export function pointLabelStride(count, width) {
+  if (count <= 1) return 1;
+  const minGap = 44;
+  return Math.max(1, Math.ceil((count * minGap) / Math.max(width, minGap)));
+}
+export function pointLabelIndexes(slots, width) {
+  const count = slots.length;
+  if (!count) return [];
+  const step = width / Math.max(count - 1, 1);
+  const minGap = 50;
+  const stride = pointLabelStride(count, width);
+  const indexes = new Set();
+  slots.forEach((slot, i) => {
+    if (slot.tokens > 0 && i % stride === 0) indexes.add(i);
+  });
+  const dataIndexes = slots
+    .map((s, i) => (s.tokens > 0 ? i : -1))
+    .filter((i) => i >= 0);
+  if (!dataIndexes.length) return [];
+  indexes.add(dataIndexes[0]);
+  indexes.add(dataIndexes[dataIndexes.length - 1]);
+  const first = dataIndexes[0];
+  const last = dataIndexes[dataIndexes.length - 1];
+  // 相邻标注至少拉开 minGap 像素，首末两点无论如何都标；末点挤掉前一个普通标注。
+  const kept = [first];
+  for (const i of [...indexes].sort((a, b) => a - b)) {
+    if (i <= first || i === last) continue;
+    if ((i - kept[kept.length - 1]) * step >= minGap) kept.push(i);
+  }
+  if (last !== first) {
+    if (kept.length > 1 && (last - kept[kept.length - 1]) * step < minGap)
+      kept.pop();
+    kept.push(last);
+  }
+  return kept;
+}
+
 export function hourlyChart(host, slots) {
   const root = svg("svg", {
     viewBox: "0 0 800 217",
@@ -443,6 +501,34 @@ export function hourlyChart(host, slots) {
         svg("circle", { cx: x(i), cy: tokenY(slot.tokens), r: 2.5, fill: "#ce7a26" }),
       );
   });
+  // 点标注：Token 标点上方、缓存占比标点下方；首末点向内锚定，不探出绘图区。
+  const labels = pointLabelIndexes(slots, HOURLY_RIGHT - HOURLY_LEFT);
+  const firstData = labels[0];
+  const lastData = labels[labels.length - 1];
+  for (const i of labels) {
+    const slot = slots[i];
+    const anchor = i === firstData ? "start" : i === lastData ? "end" : "middle";
+    const attrs = {
+      "text-anchor": anchor,
+      class: "hourly-point-label",
+      fill: "#53645f",
+    };
+    root.append(
+      svg(
+        "text",
+        { ...attrs, x: x(i), y: tokenY(slot.tokens) - 8 },
+        format(slot.tokens),
+      ),
+    );
+    if (slot.cacheShare !== null)
+      root.append(
+        svg(
+          "text",
+          { ...attrs, x: x(i), y: shareY(slot.cacheShare) + 16 },
+          `${Math.round(slot.cacheShare * 100)}%`,
+        ),
+      );
+  }
 }
 
 // 活跃热力图：与总览页同一份样式类与 level 分档；固定 90 天窗口、不随报表
@@ -529,6 +615,42 @@ function setTrendModel(name) {
   refreshTrend();
 }
 
+// 缓存占比迷你趋势：当前档期内逐日占比折线（无完整分项的日期 null 断线）。
+function renderCacheSparkline() {
+  const host = $("report-cache-sparkline");
+  host.replaceChildren();
+  const days = summary.days.filter((d) => d.known);
+  const points = days
+    .map((d) => d.cacheRatio)
+    .filter((r) => r !== null);
+  if (points.length < 2) return;
+  const W = 240;
+  const H = 44;
+  const root = svg("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    "aria-label": `缓存占比逐日趋势，区间 ${Math.round(Math.min(...points) * 100)}% 至 ${Math.round(Math.max(...points) * 100)}%`,
+  });
+  const step = (W - 8) / (days.length - 1 || 1);
+  const line = [];
+  days.forEach((d, i) => {
+    if (d.cacheRatio === null) return;
+    line.push(`${round1(4 + i * step)},${round1(H - 4 - (H - 8) * d.cacheRatio)}`);
+  });
+  root.append(
+    svg("polyline", {
+      points: line.join(" "),
+      fill: "none",
+      stroke: "#3576b7",
+      "stroke-width": 1.5,
+      "stroke-linejoin": "round",
+    }),
+  );
+  const last = line[line.length - 1].split(",");
+  root.append(svg("circle", { cx: last[0], cy: last[1], r: 2.5, fill: "#3576b7" }));
+  host.append(root, element("span", `${rangeLabel()}逐日占比`, "sparkline-note"));
+}
+
 function invalidate() {
   signature = "";
   renderReport(latest);
@@ -561,6 +683,7 @@ export function renderReport(current) {
     summary.cacheRatio === null
       ? "—"
       : percent(summary.cacheRatio);
+  renderCacheSparkline();
 }
 
 // 页内筛选绑定；由 app.js 在 DOM 就绪后调用一次。

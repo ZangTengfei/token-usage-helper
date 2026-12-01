@@ -229,14 +229,26 @@ try {
   );
   await page.locator("#report-models tr").first().click();
   assert.match(await page.locator("#report-trend-subtitle").innerText(), /^全部模型 · 近 30 天/);
+  // 每日趋势柱顶标注 + 缓存占比迷你趋势（30 天档内断言；切到「今日」后
+  // 单日无折线，sparkline 正确隐藏）
+  assert.ok(
+    (await page.locator("#report-trend .trend-value-label").count()) >= 1,
+  );
+  assert.equal(
+    await page.locator("#report-cache-sparkline svg polyline").count(),
+    1,
+  );
   await page.locator("[data-report-range='today']").click();
   const reportToday = reportSummary(snapshot, { range: "today", includeCache: true });
   assert.equal(await page.locator("#report-total").innerText(), compact(reportToday.total));
   assert.equal(await page.locator("#report-total-note").innerText(), "今日累计");
-  // 近 24 小时板块：fixture 带 3 个小时条目，渲染双轴折线
+  // 近 24 小时板块：fixture 带 3 个小时条目，渲染双轴折线 + 点标注
   assert.equal(await page.locator("#report-hourly-empty").isVisible(), false);
   assert.equal(await page.locator("#report-hourly svg polyline").count(), 2);
   assert.equal(await page.locator("#report-hourly-legend span").count(), 2);
+  assert.ok(
+    (await page.locator("#report-hourly .hourly-point-label").count()) >= 3,
+  );
   // 活跃热力图：90 天格子 + 月份标签行
   assert.equal(await page.locator("#report-heat button").count(), 90);
   assert.equal(await page.locator("#report-heat .unknown").count(), 8);
