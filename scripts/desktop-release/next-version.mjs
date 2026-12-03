@@ -1,6 +1,7 @@
-// Derives the next client version from the commit subjects merged since the last release tag.
+// Decides what a push to main releases, from the client version and the commit subjects since the last release tag.
 import { execFileSync } from 'node:child_process';
-import { appendFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { appendFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { readVersion } from './version.mjs';
 
@@ -29,26 +30,35 @@ export function nextVersion(released, subjects) {
   return { version, notes };
 }
 
-export function describe({ released, version, notes }) {
-  const lists = notes.map(([title, items]) => `### ${title}\n\n${items.map(item => `- ${item}`).join('\n')}`).join('\n\n');
-  return `将客户端版本从 ${released} 升至 ${version}，由 \`v${released}\` 之后合并的提交自动推算：有 feat 升次版本，只有 fix 或 perf 升补丁位。\n\n${lists}\n\n` +
-    `main 有新提交时本 PR 会自动更新。合并后在 Actions 运行「发布 Token 用量助手」，版本号填 ${version}，上面的列表可作为更新说明的底稿。\n`;
+// A client version above the last tag is released as it is: a hand-picked version merged to main,
+// or a bump whose release has not finished. Otherwise the commits since the tag decide.
+export function plan({ released, current, subjects }) {
+  const next = nextVersion(released, subjects);
+  if (newer(current, released)) return { action: 'release', version: current, notes: next.notes };
+  return next.version ? { action: 'bump', ...next } : { action: 'none', version: '', notes: [] };
+}
+
+// Shown to users in the update prompt, so pull request numbers are dropped.
+export function releaseNotes({ version, notes }) {
+  const text = notes.map(([title, items]) => `${title}\n${items.map(item => `- ${item.replace(/\s*\(#\d+\)$/, '')}`).join('\n')}`).join('\n\n');
+  return text || `版本 ${version} 例行更新`;
 }
 
 async function run() {
   const git = (...argv) => execFileSync('git', argv, { encoding: 'utf8' }).trim();
   const tag = git('describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*');
   const released = tag.slice(1);
-  const current = await readVersion();
-  let result = { version: '', notes: [] };
-  // A merged bump that has not been released yet already covers everything on main.
-  if (newer(current, released)) console.log(`main 已是 ${current}，等待发版，不再升版`);
-  else {
-    result = nextVersion(released, git('log', '--format=%s', `${tag}..HEAD`).split('\n'));
-    console.log(result.version ? `${released} → ${result.version}` : `${tag} 之后没有 feat、fix 或 perf，不需要升版`);
+  const result = plan({ released, current: await readVersion(), subjects: git('log', '--format=%s', `${tag}..HEAD`).split('\n') });
+  console.log({ release: `main 上的 ${result.version} 尚未发布，开始发版`, bump: `${released} → ${result.version}`,
+    none: `${tag} 之后没有 feat、fix 或 perf，不需要发版` }[result.action]);
+  let output = `action=${result.action}\nversion=${result.version}\n`;
+  if (result.version) {
+    const notes = process.env.RELEASE_NOTES?.trim() || releaseNotes(result);
+    console.log(`更新说明：\n${notes}`);
+    const mark = `NOTES_${randomUUID()}`;
+    output += `notes<<${mark}\n${notes}\n${mark}\n`;
   }
-  if (result.version) await writeFile(process.env.RELEASE_PR_BODY, describe({ released, ...result }));
-  await appendFile(process.env.GITHUB_OUTPUT, `version=${result.version}\n`);
+  await appendFile(process.env.GITHUB_OUTPUT, output);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await run();

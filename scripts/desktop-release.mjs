@@ -59,9 +59,9 @@ async function main() {
       if (!((process.platform === 'darwin' && process.arch === 'arm64' && args.platform === 'macos' && args.arch === 'arm64') || (process.platform === 'win32' && process.arch === 'x64' && args.platform === 'windows' && args.arch === 'x64') || (process.platform === 'linux' && process.arch === 'x64' && args.platform === 'linux' && args.arch === 'x64')))
         throw new Error('自动构建支持 macOS ARM64 / Windows x64 / Linux x64，需在对应系统运行');
       const base = 'desktop/token-usage-tauri/';
-      // Versions are bumped in a reviewed commit (npm run version:set), never inside the release job.
+      // The version comes from a commit (npm run version:set, or the release workflow's bump), never from this script.
       const current = await readVersion();
-      if (current !== args.version) throw new Error(`仓库中的客户端版本是 ${current}，与发布版本 ${args.version} 不一致；先运行 npm run version:set -- ${args.version} 并合并到 main`);
+      if (current !== args.version) throw new Error(`仓库中的客户端版本是 ${current}，与发布版本 ${args.version} 不一致；先运行 npm run version:set -- ${args.version} 并提交`);
       const testEnv = withoutSecrets(/^$/);
       run('npm', ['test', '--prefix', 'desktop/token-usage-tauri'], testEnv);
       run('npm', ['run', 'test:collector'], testEnv);
@@ -114,6 +114,16 @@ async function main() {
     await mkdir('output/desktop-releases', { recursive: true });
     await writeFile(resultFile, JSON.stringify(result, null, 2) + '\n');
     console.log(JSON.stringify(result, null, 2));
+    // The release workflow treats a client version above the last v* tag as unreleased and would publish it again.
+    if (args.publish && !process.env.GITHUB_ACTIONS) {
+      const tag = `v${args.version}`;
+      try {
+        if (!execFileSync('git', ['tag', '--list', tag], { encoding: 'utf8' }).trim()) execFileSync('git', ['tag', tag]);
+        execFileSync('git', ['push', 'origin', tag], { stdio: 'inherit' });
+      } catch {
+        console.warn(`未能推送 ${tag}。请手动执行 git tag ${tag} && git push origin ${tag}，否则下次合并到 main 时会重复发布这个版本。`);
+      }
+    }
   } finally {
     if (session) await session.close().catch(() => {});
     await rm(lockDir, { recursive: true, force: true });
