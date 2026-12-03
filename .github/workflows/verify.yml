@@ -99,5 +99,5 @@ jobs:
             if [ -n "$ARTIFACT_URL" ]; then
               printf '%s\n' "- [下载本次测试安装包]($ARTIFACT_URL)"
             fi
-            echo '- COS 上传和正式发布未触发，合并后由维护者批准发布。'
+            echo '- COS 上传和正式发布未触发，合并到 main 后自动发版。'
           } >> "$GITHUB_STEP_SUMMARY"

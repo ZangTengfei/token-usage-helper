@@ -1,14 +1,13 @@
 name: 发布 Token 用量助手
+# Merging to main is the one review a release needs: every push to main releases what it added.
+# Running it by hand is for drills, hand-written notes, and releasing while AUTO_RELEASE is off.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
-      version:
-        description: '版本号，须与 main 上的客户端版本一致，例如 0.5.21'
-        required: true
-        type: string
       notes:
-        description: '更新说明'
-        required: true
+        description: '更新说明（留空则按提交标题自动生成）'
         type: string
       target:
         description: '构建平台'
@@ -25,8 +24,53 @@ concurrency:
   group: desktop-release
   cancel-in-progress: false
 jobs:
+  # Decides from the state of main, so a re-run or a later push always picks up where things stand:
+  # a client version above the last v* tag is released; otherwise feat, fix or perf commits since
+  # the tag get a version bump committed to main and released in this same run.
+  plan:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE != 'false')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      # Empty when there is nothing to release; the jobs below are then skipped.
+      version: ${{ steps.plan.outputs.version }}
+      notes: ${{ steps.plan.outputs.notes }}
+      ref: ${{ steps.ref.outputs.sha }}
+      publish: ${{ github.event_name == 'push' || inputs.publish }}
+    steps:
+      # main is protected, so the bump is pushed with a maintainer-provided token.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 判断是否发版
+        id: plan
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: node scripts/desktop-release/next-version.mjs
+      - name: 向 main 提交升版
+        if: steps.plan.outputs.action == 'bump'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          HAS_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != true ]; then
+            echo "::error::未配置仓库密钥 RELEASE_BOT_TOKEN，无法向 main 提交升版。也可以手动合并 npm run version:set -- $VERSION 的提交。"
+            exit 1
+          fi
+          npm run version:set -- "$VERSION"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "chore(repo): 将客户端版本升至 $VERSION"
+          # Rejected when main has moved on; the run for that newer push takes over.
+          git push origin HEAD:main
+      - name: 记录发版提交
+        id: ref
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   build:
-    if: github.ref == 'refs/heads/main'
+    needs: plan
+    if: needs.plan.outputs.version != ''
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +83,8 @@ jobs:
     environment: desktop-release
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -56,20 +102,11 @@ jobs:
           npm ci
           npm ci --prefix desktop/token-usage-tauri
           rustup show
-      - name: 核对版本号
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          node --input-type=module -e '
-            import { readVersion } from "./scripts/desktop-release/version.mjs";
-            const current = await readVersion();
-            if (current !== process.env.RELEASE_VERSION) throw Error(`main 上的客户端版本是 ${current}，请先合并 npm run version:set -- ${process.env.RELEASE_VERSION} 的提交`);
-          '
       - name: 验证发布流程
         run: npm run desktop:release:verify
       - name: 写入更新说明
         env:
-          RELEASE_NOTES: ${{ inputs.notes }}
+          RELEASE_NOTES: ${{ needs.plan.outputs.notes }}
         run: |
           mkdir -p output/desktop-releases
           node -e 'require("fs").writeFileSync("output/desktop-releases/notes.txt", process.env.RELEASE_NOTES)'
@@ -80,7 +117,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RELEASE_PLATFORM: ${{ matrix.platform }}
           RELEASE_ARCH: ${{ matrix.arch }}
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: npm run desktop:release -- --version "$RELEASE_VERSION" --platform "$RELEASE_PLATFORM" --arch "$RELEASE_ARCH" --notes-file output/desktop-releases/notes.txt
       - name: 保留签名工件
         uses: actions/upload-artifact@v4
@@ -105,8 +142,7 @@ jobs:
   # One job releases every platform from the retained signed artifacts: each stage finishes for all
   # platforms before the next begins, and re-running this job never rebuilds (rebuilt bytes would differ).
   publish:
-    needs: build
-    if: github.ref == 'refs/heads/main'
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: desktop-release
@@ -114,10 +150,12 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_REF: ${{ needs.plan.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -154,7 +192,7 @@ jobs:
             npm run desktop:release -- --reuse-build --version "$RELEASE_VERSION" --platform "${target%-*}" --arch "${target#*-}" --upload --notes-file output/desktop-releases/notes.txt
           done
       - name: 发布官网下载
-        if: inputs.publish
+        if: needs.plan.outputs.publish == 'true'
         env:
           DESKTOP_RELEASE_SITE: https://changzhouai.club
           NEXT_PUBLIC_SUPABASE_URL: ${{ vars.NEXT_PUBLIC_SUPABASE_URL }}
@@ -166,7 +204,7 @@ jobs:
             npm run desktop:release -- --reuse-build --version "$RELEASE_VERSION" --platform "${target%-*}" --arch "${target#*-}" --publish --notes-file output/desktop-releases/notes.txt
           done
       - name: 发布应用内更新
-        if: inputs.publish
+        if: needs.plan.outputs.publish == 'true'
         env:
           TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
           TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
@@ -184,9 +222,10 @@ jobs:
             '
           done
       # Last on purpose: users are served from COS, so a failure here never blocks a release.
-      # Re-runs find the existing release and re-attach the same signed installers.
+      # Re-runs find the existing release and re-attach the same signed installers. The tag is what
+      # marks the version as released: if this step fails, re-run it before the next push to main.
       - name: 创建 GitHub Release
-        if: inputs.publish
+        if: needs.plan.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -200,7 +239,7 @@ jobs:
           if gh release view "$tag" > /dev/null 2>&1; then
             gh release upload "$tag" $files --clobber
           else
-            gh release create "$tag" $files --target "$GITHUB_SHA" --title "$tag" --notes-file notes.txt
+            gh release create "$tag" $files --target "$RELEASE_REF" --title "$tag" --notes-file notes.txt
           fi
       - name: 保留发布结果
         if: always()
@@ -213,8 +252,8 @@ jobs:
           retention-days: 14
   report:
     name: 回写 PR 发布状态
-    needs: [build, publish]
-    if: always() && github.ref == 'refs/heads/main'
+    needs: [plan, build, publish]
+    if: always() && needs.plan.outputs.version != ''
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -230,4 +269,4 @@ jobs:
       - run: node scripts/desktop-release/report-pr.mjs
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
