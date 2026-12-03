@@ -76,33 +76,23 @@ await copyFile(
   join(dist, "renderer/bridge.js"),
 );
 const sharp = createRequire(join(repo, "package.json"))("sharp");
-const mark = await readFile(join(repo, "public/logo-mark.webp"));
+// Community logo masters, copied unchanged from the community site's public/brand. Each already
+// carries the dark rounded tile; the small master is the only form allowed at 32px and below.
+const masters = await Promise.all(
+  ["logo-dark.svg", "logo-dark-small.svg"].map((name) =>
+    readFile(join(repo, "public/brand", name)),
+  ),
+);
+const logo = (display, pixels = display) =>
+  sharp(masters[display <= 32 ? 1 : 0], { density: 144 })
+    .resize(pixels, pixels)
+    .png();
 await mkdir(resources + "/icon.iconset", { recursive: true });
 for (const size of [16, 32, 128, 256, 512])
-  for (const scale of [1, 2]) {
-    const pixels = size * scale;
-    await sharp({
-      create: {
-        width: pixels,
-        height: pixels,
-        channels: 4,
-        background: "#1F1F1F",
-      },
-    })
-      .composite([
-        {
-          input: await sharp(mark)
-            .resize(Math.round(pixels * 0.75), Math.round(pixels * 0.75), {
-              fit: "inside",
-            })
-            .toBuffer(),
-        },
-      ])
-      .png()
-      .toFile(
-        `${resources}/icon.iconset/icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`,
-      );
-  }
+  for (const scale of [1, 2])
+    await logo(size, size * scale).toFile(
+      `${resources}/icon.iconset/icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`,
+    );
 if (process.platform === "darwin")
   execFileSync("iconutil", [
     "-c",
@@ -116,23 +106,13 @@ await copyFile(
   resources + "/icon.png",
 );
 await copyFile(resources + "/icon.png", dist + "/vendor/icon.png");
-for (const scale of [1, 2]) {
-  const background = Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${22 * scale}" height="${22 * scale}" viewBox="0 0 22 22"><rect width="22" height="22" rx="6" fill="#1F1F1F"/></svg>`,
+// The quick panel shows the logo at 28px.
+await logo(28, 84).toFile(dist + "/vendor/icon-small.png");
+// Menu-bar badge.
+for (const scale of [1, 2])
+  await logo(22, 22 * scale).toFile(
+    resources + `/tray${scale === 2 ? "@2x" : ""}.png`,
   );
-  await sharp(background)
-    .composite([
-      {
-        input: await sharp(mark)
-          .resize(18 * scale, 18 * scale, { fit: "inside" })
-          .png()
-          .toBuffer(),
-        gravity: "centre",
-      },
-    ])
-    .png()
-    .toFile(resources + `/tray${scale === 2 ? "@2x" : ""}.png`);
-}
 console.log(
   "Prepared shared frontend and fixed native collector; no Electron/Node runtime bundled.",
 );

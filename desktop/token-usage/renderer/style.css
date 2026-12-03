@@ -155,7 +155,6 @@ p {
   padding: 0 4px;
 }
 .brand img {
-  border-radius: 12px;
   width: 44px;
   height: 44px;
   flex: none;
@@ -1544,7 +1543,6 @@ body.tray-body {
 .tray-header img {
   width: 28px;
   height: 28px;
-  border-radius: 8px;
 }
 .tray-status {
   font-size: 11px;

@@ -45,39 +45,28 @@ await copyFile(
 );
 for (const name of ["local-usage-adapters.mjs"])
   await copyFile(join(root, "../../public/tools", name), join(vendor, name));
-// Reuse the community's existing brand asset, with macOS icon sizes.
 const sharp = require("sharp");
-const mark = await readFile(join(root, "../../public/logo-mark.webp"));
+// Community logo masters, copied unchanged from the community site's public/brand. Each already
+// carries the dark rounded tile; the small master is the only form allowed at 32px and below.
+const masters = await Promise.all(
+  ["logo-dark.svg", "logo-dark-small.svg"].map((name) =>
+    readFile(join(root, "../../public/brand", name)),
+  ),
+);
+const logo = (display, pixels = display) =>
+  sharp(masters[display <= 32 ? 1 : 0], { density: 144 })
+    .resize(pixels, pixels)
+    .png();
 await mkdir(join(vendor, "icon.iconset"), { recursive: true });
 for (const size of [16, 32, 128, 256, 512])
   for (const scale of [1, 2])
-    await sharp({
-      create: {
-        width: size * scale,
-        height: size * scale,
-        channels: 4,
-        background: "#1F1F1F",
-      },
-    })
-      .composite([
-        {
-          input: await sharp(mark)
-            .resize(
-              Math.round(size * scale * 0.75),
-              Math.round(size * scale * 0.75),
-              { fit: "inside" },
-            )
-            .toBuffer(),
-        },
-      ])
-      .png()
-      .toFile(
-        join(
-          vendor,
-          "icon.iconset",
-          `icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`,
-        ),
-      );
+    await logo(size, size * scale).toFile(
+      join(
+        vendor,
+        "icon.iconset",
+        `icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`,
+      ),
+    );
 if (process.platform === "darwin")
   execFileSync("iconutil", [
     "-c",
@@ -90,20 +79,13 @@ await copyFile(
   join(vendor, "icon.iconset/icon_256x256.png"),
   join(vendor, "icon.png"),
 );
-// Square menu-bar badge; keep the official mark at its natural aspect ratio.
-for (const scale of [1, 2, 3]) {
-  const background = Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${22 * scale}" height="${22 * scale}" viewBox="0 0 22 22"><rect width="22" height="22" rx="6" fill="#1F1F1F"/></svg>`,
+// The quick panel shows the logo at 28px.
+await logo(28, 84).toFile(join(vendor, "icon-small.png"));
+// Menu-bar badge.
+for (const scale of [1, 2, 3])
+  await logo(22, 22 * scale).toFile(
+    join(vendor, `tray${scale === 1 ? "" : `@${scale}x`}.png`),
   );
-  const logo = await sharp(mark)
-    .resize(18 * scale, 18 * scale, { fit: "inside" })
-    .png()
-    .toBuffer();
-  await sharp(background)
-    .composite([{ input: logo, gravity: "centre" }])
-    .png()
-    .toFile(join(vendor, `tray${scale === 1 ? "" : `@${scale}x`}.png`));
-}
 const license = await fetch(
   "https://raw.githubusercontent.com/junhoyeo/tokscale/v4.23.1/LICENSE",
 );
