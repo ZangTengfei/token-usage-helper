@@ -307,7 +307,7 @@
               ><select id="report-client" aria-label="工具">
                 <option value="all">全部工具</option>
               </select></div
-            ><div class="board-periods" role="group" aria-label="时间档位">
+            ><div class="report-segments" role="group" aria-label="时间档位">
               <button type="button" data-report-range="today" aria-pressed="false">今日</button>
               <button type="button" data-report-range="7" aria-pressed="false">近 7 天</button>
               <button type="button" data-report-range="30" aria-pressed="true">近 30 天</button>
@@ -324,28 +324,37 @@
             >
           </div>
           <div class="report-overview">
-            <article class="report-card">
-              <span>总 Token</span><strong id="report-total">—</strong
-              ><small id="report-total-note">等待本机读取</small>
+            <article class="report-card report-card-hero">
+              <span
+                class="metric-icon tone-green"
+                data-icon="chart"
+                aria-hidden="true"
+              ></span>
+              <div>
+                <span>总 Token</span><strong id="report-total">—</strong
+                ><small id="report-total-note">等待本机读取</small>
+              </div>
             </article>
-            <article class="report-card">
-              <span>日均 Token</span><strong id="report-daily-avg">—</strong
-              ><small id="report-daily-avg-note"></small>
-            </article>
-            <article class="report-card">
-              <span>活跃天数</span><strong id="report-active">—</strong
-              ><small id="report-active-note"></small>
-            </article>
-            <article class="report-card">
-              <span>连续天数</span><strong id="report-streak">—</strong
-              ><small id="report-streak-note"></small>
-            </article>
-            <article class="report-card">
-              <span>Top 模型</span><strong id="report-top">—</strong
-              ><small id="report-top-note"></small>
-            </article>
+            <div class="report-sub-grid">
+              <article class="report-card">
+                <span>日均 Token</span><strong id="report-daily-avg">—</strong
+                ><small id="report-daily-avg-note"></small>
+              </article>
+              <article class="report-card">
+                <span>活跃天数</span><strong id="report-active">—</strong
+                ><small id="report-active-note"></small>
+              </article>
+              <article class="report-card">
+                <span>连续天数</span><strong id="report-streak">—</strong
+                ><small id="report-streak-note"></small>
+              </article>
+              <article class="report-card report-card-model">
+                <span>Top 模型</span><strong id="report-top">—</strong
+                ><small id="report-top-note"></small>
+              </article>
+            </div>
           </div>
-          <div class="two-columns">
+          <div class="two-columns report-donuts-grid">
             <section class="panel">
               <h2>模型用量</h2>
               <div id="report-model-donut" class="donut-layout"></div>
@@ -363,44 +372,61 @@
             <div id="report-trend" class="trend-plot"></div>
             <div id="report-trend-legend" class="trend-legend"></div>
           </section>
-          <section class="panel">
-            <div class="section-heading">
-              <h2>活跃热力图</h2>
-              <span id="report-heat-subtitle" class="muted"></span>
-            </div>
-            <div class="calendar-section">
-              <div id="report-heat-months" class="months" aria-hidden="true"></div>
-              <div class="calendar-row">
-                <div class="weekdays" aria-hidden="true">
-                  <span>一</span><span>二</span><span>三</span><span>四</span
-                  ><span>五</span><span>六</span><span>日</span>
+          <div class="report-mid-grid">
+            <section class="panel">
+              <div class="section-heading">
+                <h2>活跃热力图</h2>
+                <span id="report-heat-subtitle" class="muted"></span>
+              </div>
+              <div class="calendar-section">
+                <div id="report-heat-months" class="months" aria-hidden="true"></div>
+                <div class="calendar-row">
+                  <div class="weekdays" aria-hidden="true">
+                    <span>一</span><span>二</span><span>三</span><span>四</span
+                    ><span>五</span><span>六</span><span>日</span>
+                  </div>
+                  <div
+                    id="report-heat"
+                    class="heatmap"
+                    role="group"
+                    aria-label="每日 Token 热力图（近 90 天）"
+                  ></div>
                 </div>
-                <div
-                  id="report-heat"
-                  class="heatmap"
-                  role="group"
-                  aria-label="每日 Token 热力图（近 90 天）"
-                ></div>
+                <div class="legend">
+                  <span>少</span><i class="level-1"></i><i class="level-2"></i
+                  ><i class="level-3"></i><i class="level-4"></i
+                  ><i class="level-5"></i><span>多</span><i class="zero"></i
+                  ><span>记录为 0</span><i class="unknown"></i
+                  ><span>未发现记录</span>
+                </div>
               </div>
-              <div class="legend">
-                <span>少</span><i class="level-1"></i><i class="level-2"></i
-                ><i class="level-3"></i><i class="level-4"></i
-                ><i class="level-5"></i><span>多</span><i class="zero"></i
-                ><span>记录为 0</span><i class="unknown"></i
-                ><span>未发现记录</span>
+            </section>
+            <section class="panel report-cache-panel">
+              <h2>缓存占比</h2>
+              <div class="report-cache-layout">
+                <div class="cache-stat report-cache-stat">
+                  <strong id="report-cache-rate">—</strong>
+                  <span>缓存读取 + 写入 / 总 Token</span>
+                </div>
+                <div id="report-cache-sparkline" class="sparkline"></div>
               </div>
-            </div>
-          </section>
+              <p class="hint">
+                与总览页「缓存占比」同口径；部分工具不提供缓存分项时无法计算。
+              </p>
+            </section>
+          </div>
           <section class="panel">
             <div class="section-heading">
-              <h2>近 24 小时</h2>
-              <span class="muted">北京时间整点 · 小时 Token 不含推理分项</span>
+              <div>
+                <h2>近 24 小时</h2>
+                <p class="muted report-panel-desc">北京时间整点 · 小时 Token 不含推理分项</p>
+              </div>
+              <div id="report-hourly-legend" class="trend-legend"></div>
             </div>
             <div id="report-hourly-empty" class="empty" hidden>
               当前快照未包含小时数据，重新「读取本机记录」后可见。
             </div>
             <div id="report-hourly" class="trend-plot"></div>
-            <div id="report-hourly-legend" class="trend-legend"></div>
           </section>
           <section class="panel">
             <div class="section-heading">
@@ -419,19 +445,6 @@
               </thead>
               <tbody id="report-models"></tbody>
             </table>
-          </section>
-          <section class="panel">
-            <h2>缓存占比</h2>
-            <div class="report-cache-layout">
-              <div class="cache-stat report-cache-stat">
-                <span>缓存读取 + 写入 / 总 Token</span
-                ><strong id="report-cache-rate">—</strong>
-              </div>
-              <div id="report-cache-sparkline" class="sparkline"></div>
-            </div>
-            <p class="hint">
-              与总览页「缓存占比」同口径；部分工具不提供缓存分项时无法计算。
-            </p>
           </section>
         </section>
         <section id="sources-view" class="view" hidden>

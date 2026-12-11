@@ -16,7 +16,7 @@ const short = new Intl.NumberFormat("zh-CN", {
 });
 const left = 63,
   right = 740,
-  top = 20,
+  top = 28,
   bottom = 183;
 function svg(tag, attrs = {}, text) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -144,6 +144,7 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
   const max = Math.max(...perDay.map((v) => v.reduce((a, b) => a + b, 0)));
   axis(root, max);
   const step = (right - left) / report.days.length;
+  const barWidth = Math.min(44, step * 0.72);
   const labelMode = options.valueLabels ? valueLabelMode(report.days.length) : "none";
   const sums = perDay.map((v) => v.reduce((a, b) => a + b, 0));
   const peakIndex = sums.reduce(
@@ -180,10 +181,11 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
       y -= h;
       group.append(
         svg("rect", {
-          x: x - step * 0.39,
+          x: x - barWidth / 2,
           y,
-          width: step * 0.78,
+          width: barWidth,
           height: h,
+          rx: 2,
           fill: colorOf(names[j], j),
         }),
       );

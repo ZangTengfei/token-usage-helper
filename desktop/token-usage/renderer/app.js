@@ -763,7 +763,7 @@ for (const button of document.querySelectorAll("[data-stack]")) {
 selectControls = ["client", "range"].map((id) => enhanceSelect($(id)));
 for (const id of ["client", "range", "cache"])
   $(id).onchange = () => renderCharts(true);
-initReportControls();
+selectControls.push(initReportControls());
 for (const id of ["login", "settings-login", "reopen"])
   $(id).onclick = () => act(current?.credentialPending && id !== "reopen" ? "restore" : "login");
 $("restore-connection").onclick = () => act("restore");

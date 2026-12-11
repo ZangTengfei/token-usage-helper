@@ -5,6 +5,7 @@ import {
   donutSlices,
   colorMap,
   pointLabelIndexes,
+  axisMax,
 } from "../renderer/report.mjs";
 import { valueLabelMode } from "../renderer/trends.mjs";
 
@@ -142,4 +143,11 @@ test("pointLabelIndexes drops labels that would collide in pixels, keeping endpo
     tokens: [20, 22, 23].includes(i) ? 100 : 0,
   }));
   assert.deepEqual(pointLabelIndexes(slots, 640), [20, 23]);
+});
+
+test("axisMax rounds peak up to clean 4-segment intervals", () => {
+  assert.equal(axisMax(0), 4);
+  assert.equal(axisMax(1_425_000), 1_600_000);
+  assert.equal(axisMax(90), 100);
+  assert.equal(axisMax(100), 100);
 });

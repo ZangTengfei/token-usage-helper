@@ -3,6 +3,7 @@
 // 纯函数（donutSlicePath/colorMap）可被 node --test 直接导入；DOM 绑定集中在 initReportControls。
 import { CLIENTS, FIELDS, todayISO, reportSummary, hourlyReport, heatCells, dashboard } from "./analytics.mjs";
 import { dailyChart } from "./trends.mjs";
+import { enhanceSelect } from "./select.mjs";
 
 const $ = (id) => document.getElementById(id);
 const format = (n) =>
@@ -140,6 +141,16 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
     role: "img",
     "aria-label": `${display(legendRows[0].name)} 等 ${legendRows.length} 项的用量环形图，共 ${exact(total)} Token`,
   });
+  chart.append(
+    svg("circle", {
+      cx,
+      cy,
+      r: round1((outerR + innerR) / 2),
+      fill: "none",
+      stroke: "#f2f5f3",
+      "stroke-width": round1(outerR - innerR),
+    }),
+  );
   let angle = 0;
   const legend = element("div", undefined, "donut-legend");
   // hover 高亮（recharts 同款：悬停项保持原色、其余变暗），扇区与图例联动。
@@ -313,12 +324,18 @@ function renderTable() {
       "aria-label",
       `查看 ${m.name} 的每日用量趋势`,
     );
+    const nameCell = element("td");
+    const nameWrap = element("span", undefined, "report-model-cell");
+    const dot = element("i", undefined, "report-model-dot");
+    dot.style.backgroundColor = colors.get(m.name) || GRAY;
+    nameWrap.append(dot, document.createTextNode(m.name));
+    nameCell.append(nameWrap);
     const tokens = element("td", format(m.tokens));
     tokens.title = `${exact(m.tokens)} Token`;
     const avg = element("td", format(Math.round(m.tokens / m.activeDays)));
     avg.title = `${exact(m.tokens)} Token / ${m.activeDays} 天有记录`;
     row.append(
-      element("td", m.name),
+      nameCell,
       tokens,
       element("td", percent(share)),
       avg,
@@ -356,8 +373,19 @@ function refreshTrend() {
 // 左轴缓存占比（蓝线，0–100%），右轴 Token（琥珀线），横轴北京时间整点。
 const HOURLY_LEFT = 63;
 const HOURLY_RIGHT = 737;
-const HOURLY_TOP = 20;
+const HOURLY_TOP = 28;
 const HOURLY_BOTTOM = 183;
+const STEP_LADDER = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+
+// 纵轴上限向下/向上取好读刻度（先选步长再乘 4 段），避免最高点贴顶与标签重影。
+export function axisMax(peak) {
+  if (!(peak > 0)) return 4;
+  const raw = peak / 4;
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const norm = raw / pow;
+  const step = STEP_LADDER.find((item) => item >= norm - 1e-9) ?? 10;
+  return step * pow * 4;
+}
 
 // 点标注抽稀：24 个整点全标会连成一片数字，按容器宽度取步长；
 // 首末两个有数据的点无论如何都标（Agent2API renderPointLabel 同款语义）。
@@ -405,7 +433,7 @@ export function hourlyChart(host, slots) {
     "aria-label": "近 24 小时用量趋势",
   });
   host.replaceChildren(root);
-  const maxTokens = Math.max(1, ...slots.map((s) => s.tokens));
+  const maxTokens = axisMax(Math.max(1, ...slots.map((s) => s.tokens)));
   for (let i = 0; i <= 4; i++) {
     const y = HOURLY_BOTTOM - (i * (HOURLY_BOTTOM - HOURLY_TOP)) / 4;
     root.append(
@@ -414,17 +442,17 @@ export function hourlyChart(host, slots) {
         x2: HOURLY_RIGHT,
         y1: y,
         y2: y,
-        stroke: "#dfe6e3",
-        "stroke-dasharray": "3 4",
+        stroke: i === 0 ? "#d2dcd8" : "#e8eeeb",
+        ...(i === 0 ? {} : { "stroke-dasharray": "3 4" }),
       }),
       svg(
         "text",
-        { x: HOURLY_LEFT - 8, y: y + 4, "text-anchor": "end", fill: "#53645f", "font-size": 12 },
+        { x: HOURLY_LEFT - 8, y: y + 4, "text-anchor": "end", fill: "#2f6ea8", "font-size": 11 },
         `${i * 25}%`,
       ),
       svg(
         "text",
-        { x: HOURLY_RIGHT + 8, y: y + 4, fill: "#53645f", "font-size": 12 },
+        { x: HOURLY_RIGHT + 8, y: y + 4, fill: "#b3671c", "font-size": 11 },
         format((maxTokens * i) / 4),
       ),
     );
@@ -494,11 +522,25 @@ export function hourlyChart(host, slots) {
     root.append(hit);
     if (slot.cacheShare !== null)
       root.append(
-        svg("circle", { cx: x(i), cy: shareY(slot.cacheShare), r: 2.5, fill: "#3576b7" }),
+        svg("circle", {
+          cx: x(i),
+          cy: shareY(slot.cacheShare),
+          r: 3.5,
+          fill: "#3576b7",
+          stroke: "#ffffff",
+          "stroke-width": 1.5,
+        }),
       );
     if (slot.tokens)
       root.append(
-        svg("circle", { cx: x(i), cy: tokenY(slot.tokens), r: 2.5, fill: "#ce7a26" }),
+        svg("circle", {
+          cx: x(i),
+          cy: tokenY(slot.tokens),
+          r: 3.5,
+          fill: "#ce7a26",
+          stroke: "#ffffff",
+          "stroke-width": 1.5,
+        }),
       );
   });
   // 点标注：Token 标点上方、缓存占比标点下方；首末点向内锚定，不探出绘图区。
@@ -579,7 +621,7 @@ function renderHeatmap(current) {
     cell.setAttribute("aria-label", description);
     grid.append(cell);
   }
-  $("report-heat-subtitle").textContent = `${summary.start} — ${summary.today} · 北京时间`;
+  $("report-heat-subtitle").textContent = `${days[0].date} — ${days[days.length - 1].date} · 北京时间`;
 }
 
 function renderHourly(current) {
@@ -615,7 +657,7 @@ function setTrendModel(name) {
   refreshTrend();
 }
 
-// 缓存占比迷你趋势：当前档期内逐日占比折线（无完整分项的日期 null 断线）。
+// 缓存占比迷你趋势：多日时渲染逐日面积折线；单日（如今日档）时渲染命中比例条。
 function renderCacheSparkline() {
   const host = $("report-cache-sparkline");
   host.replaceChildren();
@@ -623,32 +665,58 @@ function renderCacheSparkline() {
   const points = days
     .map((d) => d.cacheRatio)
     .filter((r) => r !== null);
-  if (points.length < 2) return;
-  const W = 240;
-  const H = 44;
+  if (points.length < 2) {
+    if (summary.cacheRatio === null) return;
+    const cacheSum = summary.buckets.cache_read + summary.buckets.cache_write;
+    const track = element("div", undefined, "report-cache-track");
+    const fill = element("div", undefined, "report-cache-fill");
+    fill.style.width = `${Math.min(100, Math.round(summary.cacheRatio * 1000) / 10)}%`;
+    track.append(fill);
+    const meta = element(
+      "span",
+      `缓存 ${format(cacheSum)} · 总计 ${format(cacheSum + summary.buckets.input + summary.buckets.output + summary.buckets.reasoning)}`,
+      "sparkline-note",
+    );
+    host.append(track, meta);
+    return;
+  }
+  const W = 260;
+  const H = 56;
+  const minR = Math.round(Math.min(...points) * 100);
+  const maxR = Math.round(Math.max(...points) * 100);
   const root = svg("svg", {
     viewBox: `0 0 ${W} ${H}`,
     role: "img",
-    "aria-label": `缓存占比逐日趋势，区间 ${Math.round(Math.min(...points) * 100)}% 至 ${Math.round(Math.max(...points) * 100)}%`,
+    "aria-label": `缓存占比逐日趋势，区间 ${minR}% 至 ${maxR}%`,
   });
-  const step = (W - 8) / (days.length - 1 || 1);
-  const line = [];
+  const step = (W - 12) / (days.length - 1 || 1);
+  const coords = [];
   days.forEach((d, i) => {
     if (d.cacheRatio === null) return;
-    line.push(`${round1(4 + i * step)},${round1(H - 4 - (H - 8) * d.cacheRatio)}`);
+    coords.push([round1(6 + i * step), round1(H - 6 - (H - 12) * d.cacheRatio)]);
   });
+  const first = coords[0];
+  const last = coords[coords.length - 1];
+  const area = `M ${first[0]} ${H - 4} L ${coords.map(([px, py]) => `${px} ${py}`).join(" L ")} L ${last[0]} ${H - 4} Z`;
   root.append(
+    svg("path", { d: area, fill: "#3576b718" }),
     svg("polyline", {
-      points: line.join(" "),
+      points: coords.map(([px, py]) => `${px},${py}`).join(" "),
       fill: "none",
       stroke: "#3576b7",
-      "stroke-width": 1.5,
+      "stroke-width": 1.8,
       "stroke-linejoin": "round",
     }),
+    svg("circle", { cx: last[0], cy: last[1], r: 3, fill: "#3576b7", stroke: "#ffffff", "stroke-width": 1.2 }),
   );
-  const last = line[line.length - 1].split(",");
-  root.append(svg("circle", { cx: last[0], cy: last[1], r: 2.5, fill: "#3576b7" }));
-  host.append(root, element("span", `${rangeLabel()}逐日占比`, "sparkline-note"));
+  host.append(
+    root,
+    element(
+      "span",
+      `${rangeLabel()}逐日波动 · ${minR === maxR ? `${maxR}%` : `${minR}%–${maxR}%`}`,
+      "sparkline-note",
+    ),
+  );
 }
 
 function invalidate() {
@@ -686,7 +754,7 @@ export function renderReport(current) {
   renderCacheSparkline();
 }
 
-// 页内筛选绑定；由 app.js 在 DOM 就绪后调用一次。
+// 页内筛选绑定；由 app.js 在 DOM 就绪后调用一次。返回增强下拉句柄供切页统一收起。
 export function initReportControls() {
   const select = $("report-client");
   for (const [id, name] of Object.entries(CLIENTS)) {
@@ -694,6 +762,7 @@ export function initReportControls() {
     option.value = id;
     select.append(option);
   }
+  const selectControl = enhanceSelect(select);
   select.onchange = () => {
     state.client = select.value;
     invalidate();
@@ -711,4 +780,5 @@ export function initReportControls() {
     state.includeCache = event.target.checked;
     invalidate();
   };
+  return selectControl;
 }
