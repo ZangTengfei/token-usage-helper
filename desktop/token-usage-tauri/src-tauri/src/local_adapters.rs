@@ -72,6 +72,25 @@ fn kiro_tokens(meta: &Value) -> Result<Option<(Vec<u64>, Vec<String>)>, String> 
     }
     Ok(Some((values, unavailable)))
 }
+// PenguinHarness records cache_read, cache_write, and output only; input and reasoning stay unavailable.
+fn penguin_tokens(r: &Value) -> Result<Option<(Vec<u64>, Vec<String>)>, String> {
+    let mut values = vec![0u64; 5];
+    let mut unavailable = vec!["input".to_string()];
+    for (idx, key) in [(1usize, "output"), (2usize, "cache_read"), (3usize, "cache_write")] {
+        let raw = &r[key];
+        if raw.is_null() {
+            unavailable.push(FIELDS[idx].into());
+        } else {
+            values[idx] = count(raw)?;
+        }
+    }
+    unavailable.push("reasoning".into());
+    if values.iter().all(|n| *n == 0) {
+        return Ok(None);
+    }
+    unavailable.sort();
+    Ok(Some((values, unavailable)))
+}
 fn tokens(u: &Value, kind: &str, legacy: bool) -> Result<Option<(Vec<u64>, Vec<String>)>, String> {
     if !u.is_object() {
         return Ok(None);
@@ -278,6 +297,11 @@ pub fn paths(
     } else {
         None
     };
+    let penguin_home = if use_env {
+        std::env::var_os("PENGUIN_HOME").map(PathBuf::from)
+    } else {
+        None
+    };
     let support = [
         home.join("Library/Application Support"),
         appdata.unwrap_or_else(|| home.join("AppData/Roaming")),
@@ -322,6 +346,15 @@ pub fn paths(
                 ],
             ),
         ),
+        (
+            "penguin".into(),
+            (
+                vec![penguin_home
+                    .unwrap_or_else(|| home.join(".penguin/data"))
+                    .join("web.db")],
+                vec![],
+            ),
+        ),
     ]))
 }
 pub fn detect(home: &Path) -> Value {
@@ -344,7 +377,7 @@ pub fn detect(home: &Path) -> Value {
             }
         }
         Err(_) => {
-            for id in ["zcode", "teleagent", "qoder", "kiro"] {
+            for id in ["zcode", "teleagent", "qoder", "kiro", "penguin"] {
                 result[id] = json!("unavailable");
             }
         }
@@ -637,6 +670,48 @@ pub fn collect(home: &Path, clients: &[String]) -> Result<Vec<Row>, String> {
                     let info=object(&r["model_info"]);let model=get(&info,&["model_key","modelKey"]);
                     calls.add(client,namespace,r["id"].as_str().ok_or("调用缺少标识。")?,r["session_id"].as_str().unwrap_or(""),&r["gmt_create"],model,tokens(&object(&r["token_info"]),"qoder-ide",false)?,epoch(&r["gmt_create"]).unwrap_or(0))?;
                 }
+            } else if client == "penguin" {
+                let columns = db
+                    .prepare("PRAGMA table_info(usage_records)")
+                    .map_err(|_| "无法读取PenguinHarness表结构。")?
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|_| "无法读取PenguinHarness表结构。")?
+                    .collect::<Result<BTreeSet<_>, _>>()
+                    .map_err(|_| "无法读取PenguinHarness表结构。")?;
+                for key in ["id", "ts", "model_id", "cache_read", "cache_write", "output"] {
+                    if !columns.contains(key) {
+                        return Err("PenguinHarness 用量表结构不兼容。".into());
+                    }
+                }
+                let session_col = if columns.contains("session_id") {
+                    "session_id"
+                } else {
+                    "'' AS session_id"
+                };
+                let mut filters = vec!["?1 IS NOT NULL"];
+                if columns.contains("status") {
+                    filters.push("status='completed'");
+                }
+                if columns.contains("purpose") {
+                    filters.push("(purpose IS NULL OR purpose='')");
+                }
+                let query = format!(
+                    "SELECT CAST(id AS TEXT) AS id,{},model_id,ts,cache_read,cache_write,output FROM usage_records WHERE {}",
+                    session_col,
+                    filters.join(" AND ")
+                );
+                for r in sql_rows(&db, &query, first)? {
+                    calls.add(
+                        client,
+                        namespace,
+                        r["id"].as_str().ok_or("调用缺少标识。")?,
+                        r["session_id"].as_str().unwrap_or(""),
+                        &r["ts"],
+                        &r["model_id"],
+                        penguin_tokens(&r)?,
+                        epoch(&r["ts"]).unwrap_or(0),
+                    )?;
+                }
             } else {
                 let columns = db
                     .prepare("PRAGMA table_info(model_usage)")
@@ -817,6 +892,7 @@ mod tests {
             "teleagent".into(),
             "qoder".into(),
             "kiro".into(),
+            "penguin".into(),
         ];
         let mirrored = home.path().join(".kiro/sessions/cli/mirror.json");
         fs::create_dir_all(mirrored.parent().unwrap()).unwrap();
@@ -841,6 +917,90 @@ mod tests {
         };
         snapshot.validate().unwrap();
         assert_eq!(detect(home.path())["qoder"], "found");
+        assert_eq!(detect(home.path())["penguin"], "found");
+    }
+    #[test]
+    fn penguin_usage_records_filters_purpose_status_and_handles_wal() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".penguin/data/web.db");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+            CREATE TABLE usage_records(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                date TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                origin_session_id TEXT,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                cache_read INTEGER NOT NULL,
+                cache_write INTEGER NOT NULL,
+                output INTEGER NOT NULL,
+                total INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'completed',
+                purpose TEXT
+            );",
+        )
+        .unwrap();
+        let ts = format!("{}T02:00:01.000Z", model::today());
+        let old_ts = "2020-01-01T00:00:00.000Z";
+        db.execute(
+            "INSERT INTO usage_records(ts,date,project_id,agent_id,session_id,provider,model_id,cache_read,cache_write,output,total,status,purpose) VALUES(?1,?2,'default_project','default_agent','PRIVATE_SESSION','penguin-go','gemini-4-hydrogen',100,40,10,150,'completed',NULL)",
+            rusqlite::params![ts, model::today().to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO usage_records(ts,date,project_id,agent_id,session_id,provider,model_id,cache_read,cache_write,output,total,status,purpose) VALUES(?1,?2,'default_project','default_agent','PRIVATE_SESSION','penguin-go','gemini-4-hydrogen',0,0,0,0,'aborted',NULL)",
+            rusqlite::params![ts, model::today().to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO usage_records(ts,date,project_id,agent_id,session_id,provider,model_id,cache_read,cache_write,output,total,status,purpose) VALUES(?1,?2,'default_project','default_agent','PRIVATE_SESSION','penguin-go','gemini-4-hydrogen',0,1000,0,1000,'completed','builtin:web_search')",
+            rusqlite::params![ts, model::today().to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO usage_records(ts,date,project_id,agent_id,session_id,provider,model_id,cache_read,cache_write,output,total,status,purpose) VALUES(?1,'2020-01-01','default_project','default_agent','PRIVATE_SESSION','penguin-go','gemini-4-hydrogen',500,500,50,1050,'completed',NULL)",
+            rusqlite::params![old_ts],
+        )
+        .unwrap();
+        // Keep connection open so WAL stays active while reading read-only.
+        let rows = collect(home.path(), &["penguin".into()]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].client, "penguin");
+        assert_eq!(rows[0].model, "gemini-4-hydrogen");
+        assert_eq!(
+            (
+                rows[0].input,
+                rows[0].output,
+                rows[0].cache_read,
+                rows[0].cache_write,
+                rows[0].reasoning
+            ),
+            (0, 10, 100, 40, 0)
+        );
+        assert_eq!(rows[0].unavailable, vec!["input", "reasoning"]);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("PRIVATE"));
+        // Negative counter rejects safely without silent corruption.
+        db.execute(
+            "INSERT INTO usage_records(ts,date,project_id,agent_id,session_id,provider,model_id,cache_read,cache_write,output,total,status,purpose) VALUES(?1,?2,'default_project','default_agent','s','penguin-go','gemini-4-hydrogen',-1,10,5,14,'completed',NULL)",
+            rusqlite::params![ts, model::today().to_string()],
+        )
+        .unwrap();
+        assert!(collect(home.path(), &["penguin".into()]).is_err());
+        drop(db);
+        let bad_home = tempfile::tempdir().unwrap();
+        let bad_db = bad_home.path().join(".penguin/data/web.db");
+        fs::create_dir_all(bad_db.parent().unwrap()).unwrap();
+        Connection::open(bad_db)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated(id)")
+            .unwrap();
+        assert!(collect(bad_home.path(), &["penguin".into()]).is_err());
     }
     #[test]
     fn zcode_text_is_not_token_usage_and_cache_total_is_authoritative() {

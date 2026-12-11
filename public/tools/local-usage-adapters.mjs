@@ -132,6 +132,21 @@ function kiroCounters(meta) {
   return { ...Object.fromEntries(FIELDS.map(f => [f, u[f] === undefined ? 0 : number(u[f])])),
     ...(unavailable.length ? { unavailable } : {}) };
 }
+// PenguinHarness records cache_read, cache_write, and output only; input and reasoning stay unavailable.
+function penguinCounters(row) {
+  if (!row || typeof row !== "object") return null;
+  const values = { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 };
+  const unavailable = ["input"];
+  for (const key of ["output", "cache_read", "cache_write"]) {
+    const raw = row[key];
+    if (raw === undefined || raw === null) unavailable.push(key);
+    else values[key] = number(raw);
+  }
+  unavailable.push("reasoning");
+  if (!values.output && !values.cache_read && !values.cache_write) return null;
+  unavailable.sort();
+  return { ...values, unavailable };
+}
 async function exists(p) {
   try {
     return (await stat(p)).isFile();
@@ -184,6 +199,10 @@ export async function localSourcePaths(home, env = {}, selected = null) {
         join(env.QODER_CONFIG_DIR || join(home, ".qoder"), "projects"),
         join(home, ".qoder-cn/projects"),
       ],
+    },
+    penguin: {
+      db: [join(env.PENGUIN_HOME || join(home, ".penguin/data"), "web.db")],
+      logs: [],
     },
   };
 }
@@ -329,6 +348,43 @@ export async function collectLocalSources(
               info?.model_key || info?.modelKey,
               counters(object(r.token_info), "qoder-ide"),
               epoch(r.gmt_create),
+            );
+          }
+        } else if (client === "penguin") {
+          const columns = new Set(
+            db
+              .prepare("PRAGMA table_info(usage_records)")
+              .all()
+              .map((c) => c.name),
+          );
+          for (const key of [
+            "id",
+            "ts",
+            "model_id",
+            "cache_read",
+            "cache_write",
+            "output",
+          ])
+            if (!columns.has(key))
+              throw new Error("PenguinHarness 用量表结构不兼容。");
+          const sessionCol = columns.has("session_id")
+            ? "session_id"
+            : "'' AS session_id";
+          const filters = ["? IS NOT NULL"];
+          if (columns.has("status")) filters.push("status='completed'");
+          if (columns.has("purpose"))
+            filters.push("(purpose IS NULL OR purpose='')");
+          const query = `SELECT CAST(id AS TEXT) AS id,${sessionCol},model_id,ts,cache_read,cache_write,output FROM usage_records WHERE ${filters.join(" AND ")}`;
+          for (const r of db.prepare(query).iterate(first)) {
+            add(
+              client,
+              namespace,
+              r.id,
+              r.session_id,
+              r.ts,
+              r.model_id,
+              penguinCounters(r),
+              epoch(r.ts) || 0,
             );
           }
         } else {

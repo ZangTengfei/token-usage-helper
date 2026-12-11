@@ -127,6 +127,12 @@ export const SOURCES = [
     "defaultEnabled": false
   },
   {
+    "id": "penguin",
+    "label": "PenguinHarness",
+    "adapter": "local-v1",
+    "defaultEnabled": false
+  },
+  {
     "id": "antigravity",
     "label": "Antigravity",
     "adapter": "tokscale",

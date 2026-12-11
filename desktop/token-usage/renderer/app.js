@@ -82,6 +82,7 @@ const toolTones = {
   teleagent: "purple",
   qoder: "green",
   kiro: "purple",
+  penguin: "blue",
 };
 function toolMark(client) {
   const mark = element(
@@ -744,6 +745,7 @@ for (const [id, name] of Object.entries(CLIENTS)) {
     cursor: "同一份账号用量 CSV 只在一台电脑导入，避免跨设备重复累计",
     goose: "推理分项按总量差额推算",
     droid: "会话累计量按采集器规则分配到日期",
+    penguin: "按缓存读取、缓存写入和输出统计；输入与推理不单独拆分",
   }[id];
   if (note) info.append(element("p", note, "hint"));
   row.append(toolMark(id), info, toggle);

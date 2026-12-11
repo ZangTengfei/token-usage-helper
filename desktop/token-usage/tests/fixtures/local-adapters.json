@@ -116,6 +116,77 @@
           "value": "{\"model_info\": {\"model_id\": \"kiro-model\"}, \"history\": [{\"user\": {\"content\": \"PRIVATE_BODY\"}, \"request_metadata\": {\"stream_end_timestamp_ms\": \"$MS\", \"input_tokens\": 80, \"output_tokens\": 30, \"cache_read_input_tokens\": 20, \"cache_write_input_tokens\": 5, \"reasoning_tokens\": 5}}, {\"request_metadata\": {\"stream_end_timestamp_ms\": \"$MS\", \"input_tokens\": 0, \"output_tokens\": 0, \"context_usage_percentage\": 50, \"response_size\": 4000}}, {\"request_metadata\": {\"stream_end_timestamp_ms\": \"$MS\", \"input_tokens\": 9, \"token_usage\": {\"input_tokens\": 999, \"output_tokens\": 4}}}, {\"request_metadata\": {\"stream_end_timestamp_ms\": 1, \"input_tokens\": 999, \"output_tokens\": 999}}]}"
         }
       ]
+    },
+    {
+      "path": ".penguin/data/web.db",
+      "schema": "CREATE TABLE usage_records(id INTEGER PRIMARY KEY AUTOINCREMENT,ts TEXT NOT NULL,date TEXT NOT NULL,project_id TEXT NOT NULL,agent_id TEXT NOT NULL,session_id TEXT NOT NULL,origin_session_id TEXT,provider TEXT NOT NULL,model_id TEXT NOT NULL,cache_read INTEGER NOT NULL,cache_write INTEGER NOT NULL,output INTEGER NOT NULL,total INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'completed',purpose TEXT);",
+      "table": "usage_records",
+      "rows": [
+        {
+          "ts": "$ISO",
+          "date": "$DAY",
+          "project_id": "default_project",
+          "agent_id": "default_agent",
+          "session_id": "PRIVATE_PENGUIN_SESSION",
+          "origin_session_id": null,
+          "provider": "penguin-go",
+          "model_id": "penguin-model",
+          "cache_read": 70,
+          "cache_write": 25,
+          "output": 15,
+          "total": 110,
+          "status": "completed",
+          "purpose": null
+        },
+        {
+          "ts": "$ISO",
+          "date": "$DAY",
+          "project_id": "default_project",
+          "agent_id": "default_agent",
+          "session_id": "PRIVATE_PENGUIN_SESSION",
+          "origin_session_id": null,
+          "provider": "penguin-go",
+          "model_id": "penguin-model",
+          "cache_read": 30,
+          "cache_write": 10,
+          "output": 5,
+          "total": 45,
+          "status": "completed",
+          "purpose": null
+        },
+        {
+          "ts": "$ISO",
+          "date": "$DAY",
+          "project_id": "default_project",
+          "agent_id": "default_agent",
+          "session_id": "PRIVATE_PENGUIN_SESSION",
+          "origin_session_id": null,
+          "provider": "penguin-go",
+          "model_id": "penguin-model",
+          "cache_read": 0,
+          "cache_write": 0,
+          "output": 0,
+          "total": 0,
+          "status": "aborted",
+          "purpose": null
+        },
+        {
+          "ts": "$ISO",
+          "date": "$DAY",
+          "project_id": "default_project",
+          "agent_id": "default_agent",
+          "session_id": "PRIVATE_PENGUIN_SESSION",
+          "origin_session_id": null,
+          "provider": "penguin-go",
+          "model_id": "penguin-model",
+          "cache_read": 0,
+          "cache_write": 1000,
+          "output": 0,
+          "total": 1000,
+          "status": "completed",
+          "purpose": "builtin:web_search"
+        }
+      ]
     }
   ],
   "logs": [
@@ -388,6 +459,20 @@
       "cache_write": 5,
       "reasoning": 0,
       "unavailable": [
+        "reasoning"
+      ]
+    },
+    {
+      "date": "$DAY",
+      "client": "penguin",
+      "model": "penguin-model",
+      "input": 0,
+      "output": 20,
+      "cache_read": 100,
+      "cache_write": 35,
+      "reasoning": 0,
+      "unavailable": [
+        "input",
         "reasoning"
       ]
     }

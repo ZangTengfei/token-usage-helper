@@ -44,11 +44,11 @@ const configDir =
 const configFile = join(configDir, "config.json");
 // BEGIN GENERATED USAGE SOURCES
 // prettier-ignore
-export const SUPPORTED_CLIENTS = ["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","antigravity"];
+export const SUPPORTED_CLIENTS = ["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","penguin","antigravity"];
 // prettier-ignore
 export const DEFAULT_CLIENTS = ["codex","claude","opencode"];
 // prettier-ignore
-const LOCAL_CLIENTS = ["zcode","teleagent","qoder","kiro"];
+const LOCAL_CLIENTS = ["zcode","teleagent","qoder","kiro","penguin"];
 // END GENERATED USAGE SOURCES
 const allowedClients = new Set(SUPPORTED_CLIENTS);
 const antigravityClients = ["antigravity", "antigravity-cli", "antigravity-extension"];

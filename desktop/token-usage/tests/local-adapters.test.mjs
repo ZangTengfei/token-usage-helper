@@ -10,7 +10,7 @@ import {
 } from "../../../public/tools/local-usage-adapters.mjs";
 import { collect, dateWindow } from "../../../public/tools/club-usage.mjs";
 import { normalizeLocalSnapshot, dashboard } from "../renderer/analytics.mjs";
-const sources = ["zcode", "teleagent", "qoder", "kiro"];
+const sources = ["zcode", "teleagent", "qoder", "kiro", "penguin"];
 const day = dateWindow().until,
   iso = day + "T02:00:01Z",
   ms = Date.parse(iso);
@@ -303,3 +303,56 @@ test('Qoder CLI distinguishes native SDK, OpenAI and explicit totals; Credits ca
     await assert.rejects(collectLocalSources(root,['qoder'],dateWindow().since,day),/口径无法识别/);
   }
 });
+
+test("PenguinHarness respects PENGUIN_HOME, WAL mode, filters aborted/purpose and rejects invalid rows", async (t) => {
+  const root = await home(t);
+  const custom = join(root, "custom-penguin");
+  const dbPath = join(custom, "web.db");
+  await mkdir(custom, { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE usage_records(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      date TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      origin_session_id TEXT,
+      provider TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      cache_read INTEGER NOT NULL,
+      cache_write INTEGER NOT NULL,
+      output INTEGER NOT NULL,
+      total INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'completed',
+      purpose TEXT
+    );`);
+  const insert = db.prepare(
+    "INSERT INTO usage_records(ts,date,project_id,agent_id,session_id,provider,model_id,cache_read,cache_write,output,total,status,purpose) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
+  );
+  insert.run(iso, day, "default_project", "default_agent", "PRIVATE_SESSION", "penguin-go", "gemini-4-hydrogen", 100, 40, 10, 150, "completed", null);
+  insert.run(iso, day, "default_project", "default_agent", "PRIVATE_SESSION", "penguin-go", "gemini-4-hydrogen", 0, 0, 0, 0, "aborted", null);
+  insert.run(iso, day, "default_project", "default_agent", "PRIVATE_SESSION", "penguin-go", "gemini-4-hydrogen", 0, 1000, 0, 1000, "completed", "builtin:web_search");
+  insert.run("2020-01-01T00:00:00Z", "2020-01-01", "default_project", "default_agent", "PRIVATE_SESSION", "penguin-go", "gemini-4-hydrogen", 500, 500, 50, 1050, "completed", null);
+  assert.deepEqual((await detectLocalSources(root, { PENGUIN_HOME: custom })).penguin, "found");
+  const rows = await collectLocalSources(root, ["penguin"], dateWindow().since, day, { PENGUIN_HOME: custom });
+  assert.deepEqual(rows, [{
+    date: day,
+    client: "penguin",
+    model: "gemini-4-hydrogen",
+    input: 0,
+    output: 10,
+    cache_read: 100,
+    cache_write: 40,
+    reasoning: 0,
+    unavailable: ["input", "reasoning"],
+  }]);
+  insert.run(iso, day, "default_project", "default_agent", "s", "penguin-go", "gemini-4-hydrogen", -1, 10, 5, 14, "completed", null);
+  await assert.rejects(
+    collectLocalSources(root, ["penguin"], dateWindow().since, day, { PENGUIN_HOME: custom }),
+    /非负整数/
+  );
+  db.close();
+});
+

@@ -8,3 +8,4 @@ ZCode与TeleAgent图标取自Nwflower/dsh-chat-import的assets/agents（MIT项�
 
 Kiro CLI 图标来自官方 https://kiro.dev/apple-icon.png，仅缩为64px WebP供本地来源识别，商标归原权利人。
 Antigravity 图标来自 Tokscale v4.23.1 的 `packages/frontend/public/assets/v2/agents/client-antigravity.webp`，缩放至 64px WebP 后随客户端打包。
+PenguinHarness 图标从本机官方 PenguinHarness.app 的 Contents/Resources/icon.icns 提取并缩为64px WebP，仅用于来源识别，商标归原权利人。
