@@ -234,7 +234,10 @@ export function mergeHours(groups) {
   return hours.length <= 48 ? hours : [];
 }
 async function runHourly(executable, group, directory, windowsNpx) {
-  const { since, until } = dateWindow();
+  const { until } = dateWindow();
+  const start = new Date(`${until}T00:00:00Z`);
+  start.setUTCDate(start.getUTCDate() - 1);
+  const since = start.toISOString().slice(0, 10);
   const args = [
     ...(executable ? [] : ["--yes", COLLECTOR]),
     "hourly",
@@ -248,6 +251,7 @@ async function runHourly(executable, group, directory, windowsNpx) {
     until,
     "--hide-zero",
     "--no-spinner",
+    "--offline",
     "--json",
   ];
   if (group.home) args.push("--home", group.home);

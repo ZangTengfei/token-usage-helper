@@ -538,7 +538,7 @@ pub(crate) async fn collect_with_options(
 
 /// 小时粒度采集：tokscale `hourly --json`，仅最近 48 小时窗口。
 /// 与 graph 同一批次、同一 --home / CODEX_HOME、同一时区，保证口径一致；
-/// hourly 暂无 --offline 参数，任何失败都返回 Err 由调用方降级处理。
+/// 使用 --offline 避免无网/无代理环境拉取在线定价表卡死，失败时静默降级不阻断采集。
 async fn run_hourly(
     executable: &Path,
     batch: &Batch,
@@ -574,6 +574,7 @@ async fn run_hourly(
             &until,
             "--hide-zero",
             "--no-spinner",
+            "--offline",
             "--json",
         ])
         .env("TZ", "Asia/Shanghai")
