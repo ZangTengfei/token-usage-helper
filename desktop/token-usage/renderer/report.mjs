@@ -43,10 +43,18 @@ const COLORS = [
   "#6f8a35",
   "#6c7a86",
 ];
+const TOOL_COLORS = [
+  "#0ea5a4",
+  "#2563eb",
+  "#8b5cf6",
+  "#ea580c",
+  "#db2777",
+  "#16a34a",
+  "#0284c7",
+  "#64748b",
+];
 const GRAY = "#82909a";
-const DONUT = { size: 220, inner: 0.62, outer: 0.88, padAngle: 2 };
-// 扇区内的百分比标签只在 ≥3% 时画（再小就叠成一团）。
-const LABEL_MIN = 0.03;
+const DONUT = { size: 220, inner: 0.65, outer: 0.91, padAngle: 2 };
 
 function svg(tag, attrs = {}, text) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -122,7 +130,19 @@ export function donutSlices(rows, threshold = 0.01) {
   return { slices, total };
 }
 
-function donut(host, rows, colors, { display = (name) => name, empty, clickable, threshold = 0.01 } = {}) {
+function donut(
+  host,
+  rows,
+  colors,
+  {
+    display = (name) => name,
+    empty,
+    clickable,
+    activeName = "",
+    iconFor = null,
+    threshold = 0.01,
+  } = {},
+) {
   host.replaceChildren();
   const legendRows = (rows || []).filter((r) => r.tokens > 0);
   const { slices, total } = donutSlices(rows, threshold);
@@ -153,31 +173,66 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
   );
   let angle = 0;
   const legend = element("div", undefined, "donut-legend");
-  // hover 高亮（recharts 同款：悬停项保持原色、其余变暗），扇区与图例联动。
+  const centerMain = svg(
+    "text",
+    { x: cx, y: cy - 3, "text-anchor": "middle", class: "donut-total" },
+    format(total),
+  );
+  const centerSub = svg(
+    "text",
+    { x: cx, y: cy + 16, "text-anchor": "middle", class: "donut-total-sub" },
+    "总 Token",
+  );
+  const clipLabel = (label) =>
+    label.length > 14 ? `${label.slice(0, 12)}…` : label;
+
+  // hover 高亮（recharts 同款：悬停项保持原色、其余变暗），同时刷新圆心读数。
   const sliceNodes = new Map();
-  const highlight = (name) => {
+  const legendItems = new Map();
+  const highlight = (name, row = null) => {
     for (const [key, node] of sliceNodes)
-      node.setAttribute("fill-opacity", !name || key === name ? "1" : "0.28");
+      node.setAttribute("fill-opacity", !name || key === name ? "1" : "0.26");
+    for (const [key, item] of legendItems)
+      item.classList.toggle("hovered", !!name && key === name);
+    if (name && row) {
+      centerMain.textContent = format(row.tokens);
+      centerSub.textContent = `${clipLabel(display(name))} · ${percent(row.tokens / total)}`;
+    } else {
+      centerMain.textContent = format(total);
+      centerSub.textContent = "总 Token";
+    }
   };
   const highlightReset = () => highlight("");
   for (const row of legendRows) {
     const share = row.tokens / total;
+    const isActive = !!activeName && activeName === row.name;
     const item = element(
       "button",
       undefined,
-      "donut-item" + (clickable ? " clickable" : ""),
+      "donut-item" +
+        (clickable ? " clickable" : "") +
+        (isActive ? " active" : ""),
     );
     item.type = "button";
-    const dot = element("i");
-    dot.style.backgroundColor = colors.get(row.name) || GRAY;
+    const color = colors.get(row.name) || GRAY;
+    const icon = iconFor ? iconFor(row.name, color) : null;
     const name = element("span", display(row.name), "donut-name");
     name.title = display(row.name);
     const tokens = element("b", format(row.tokens));
     tokens.title = `${exact(row.tokens)} Token`;
-    item.append(dot, name, tokens, element("small", percent(share)));
-    if (clickable) item.onclick = () => clickable(row.name);
-    item.onmouseenter = () => highlight(row.name);
+    if (icon) {
+      item.append(icon);
+    } else {
+      const dot = element("i");
+      dot.style.backgroundColor = color;
+      item.append(dot);
+    }
+    item.append(name, tokens, element("small", percent(share)));
+    if (clickable)
+      item.onclick = () => clickable(isActive ? "" : row.name);
+    item.onmouseenter = () => highlight(row.name, row);
     item.onmouseleave = highlightReset;
+    legendItems.set(row.name, item);
     legend.append(item);
   }
   for (const slice of slices) {
@@ -187,13 +242,13 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
     const start = angle + gap;
     const end = angle + sweep - gap;
     angle += sweep;
-    const fill = slice.other ? GRAY : (colors.get(slice.name) || GRAY);
+    const fill = slice.other ? GRAY : colors.get(slice.name) || GRAY;
     const path = svg("path", {
       d: donutSlicePath(cx, cy, outerR, innerR, start, end),
       fill,
       "fill-rule": "evenodd",
       stroke: "#ffffff",
-      "stroke-width": 1.5,
+      "stroke-width": 1.8,
     });
     path.append(
       svg(
@@ -205,31 +260,15 @@ function donut(host, rows, colors, { display = (name) => name, empty, clickable,
     // 「其他」聚合扇区在图例中没有对应行，不参与 hover 联动。
     if (!slice.other) {
       sliceNodes.set(slice.name, path);
-      path.onmouseenter = () => highlight(slice.name);
+      path.onmouseenter = () => highlight(slice.name, slice);
       path.onmouseleave = highlightReset;
+      if (clickable)
+        path.onclick = () =>
+          clickable(activeName === slice.name ? "" : slice.name);
     }
     chart.append(path);
-    if (slice.share >= LABEL_MIN) {
-      const mid = ((start + end) / 2 - 90) * (Math.PI / 180);
-      const r = (outerR + innerR) / 2;
-      chart.append(
-        svg(
-          "text",
-          {
-            x: round1(cx + r * Math.cos(mid)),
-            y: round1(cy + r * Math.sin(mid) + 3),
-            "text-anchor": "middle",
-            class: "donut-percent",
-          },
-          `${Math.round(slice.share * 100)}%`,
-        ),
-      );
-    }
   }
-  chart.append(
-    svg("text", { x: cx, y: cy - 4, "text-anchor": "middle", class: "donut-total" }, format(total)),
-    svg("text", { x: cx, y: cy + 16, "text-anchor": "middle", class: "donut-total-sub" }, "总 Token"),
-  );
+  chart.append(centerMain, centerSub);
   host.append(chart, legend);
 }
 
@@ -254,11 +293,38 @@ let signature = "";
 let summary = null;
 let colors = new Map();
 
+function toolColorMap(rows) {
+  const map = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!(Number(row?.tokens) > 0) || map.has(row.name)) continue;
+    map.set(row.name, TOOL_COLORS[map.size % TOOL_COLORS.length]);
+  }
+  return map;
+}
+
+function toolMiniIcon(id, color) {
+  const wrap = element("span", undefined, "donut-tool-badge");
+  wrap.style.borderColor = color;
+  const img = element("img", undefined, "donut-tool-icon");
+  img.src = `icons/${id}.webp`;
+  img.alt = "";
+  img.width = 16;
+  img.height = 16;
+  img.decoding = "async";
+  img.onerror = () => wrap.remove();
+  wrap.append(img);
+  return wrap;
+}
+
 function renderCards(current) {
   const empty = !current.snapshot;
   const lastActive = [...summary.days]
     .reverse()
     .find((d) => d.known && d.total > 0);
+  const peakDay = summary.days.reduce(
+    (best, d) => (d.total > (best?.total || 0) ? d : best),
+    null,
+  );
   $("report-total").textContent = empty ? "—" : format(summary.total);
   $("report-total").title = empty ? "" : `${exact(summary.total)} Token`;
   $("report-total-note").textContent = empty
@@ -267,35 +333,59 @@ function renderCards(current) {
   $("report-daily-avg").textContent = empty ? "—" : format(summary.dailyAvg);
   $("report-daily-avg-note").textContent = empty
     ? ""
-    : `按 ${summary.range} 天均摊`;
-  $("report-active").textContent = empty ? "—" : `${summary.activeDays} 天`;
-  $("report-active-note").textContent = empty
-    ? ""
-    : `${summary.range} 天中有记录`;
-  $("report-streak").textContent = empty ? "—" : `${summary.streak} 天`;
+    : summary.range === 1
+      ? "当日单日统计"
+      : `按 ${summary.range} 天均摊${peakDay?.total ? ` · 峰值 ${format(peakDay.total)}` : ""}`;
+  $("report-active").textContent = empty
+    ? "—"
+    : `${summary.activeDays} / ${summary.range} 天`;
+  const streakPill = $("report-streak");
+  if (!empty && summary.streak > 0) {
+    streakPill.textContent = `连续 ${summary.streak} 天`;
+    streakPill.hidden = false;
+  } else {
+    streakPill.textContent = "";
+    streakPill.hidden = true;
+  }
   $("report-streak-note").textContent = empty
     ? ""
     : summary.streak
-      ? `截至 ${lastActive.date}`
+      ? `最近活跃 ${lastActive.date}`
       : "暂无连续记录";
   const top = summary.models[0];
+  const topDot = $("report-top-dot");
   $("report-top").textContent = empty || !top ? "—" : top.name;
   $("report-top").title = empty || !top ? "" : top.name;
+  if (!empty && top) {
+    topDot.style.backgroundColor = colors.get(top.name) || GRAY;
+    topDot.hidden = false;
+  } else {
+    topDot.hidden = true;
+  }
   $("report-top-note").textContent = empty
     ? ""
     : top
-      ? `${percent(top.share)} · ${format(top.tokens)} Token`
+      ? `占比 ${percent(top.share)} · ${format(top.tokens)} Token`
       : "当前范围无用量";
+  const chip = $("report-model-chip");
+  if (state.trendModel) {
+    $("report-model-chip-text").textContent = `模型：${state.trendModel}`;
+    chip.hidden = false;
+  } else {
+    chip.hidden = true;
+  }
 }
 
 function renderDonuts() {
   donut($("report-model-donut"), summary.models, colors, {
     empty: "当前范围暂无模型用量。",
     clickable: setTrendModel,
+    activeName: state.trendModel,
   });
-  donut($("report-tool-donut"), summary.tools, colorMap(summary.tools), {
+  donut($("report-tool-donut"), summary.tools, toolColorMap(summary.tools), {
     display: (name) => CLIENTS[name] || name,
     empty: "当前范围暂无工具用量。",
+    iconFor: toolMiniIcon,
   });
 }
 
@@ -313,6 +403,7 @@ function renderTable() {
   }
   for (const m of rows) {
     const share = summary.total ? m.tokens / summary.total : 0;
+    const color = colors.get(m.name) || GRAY;
     const row = element(
       "tr",
       undefined,
@@ -327,17 +418,27 @@ function renderTable() {
     const nameCell = element("td");
     const nameWrap = element("span", undefined, "report-model-cell");
     const dot = element("i", undefined, "report-model-dot");
-    dot.style.backgroundColor = colors.get(m.name) || GRAY;
+    dot.style.backgroundColor = color;
     nameWrap.append(dot, document.createTextNode(m.name));
     nameCell.append(nameWrap);
     const tokens = element("td", format(m.tokens));
     tokens.title = `${exact(m.tokens)} Token`;
+    const shareCell = element("td");
+    const shareWrap = element("div", undefined, "report-share-cell");
+    const shareText = element("span", percent(share));
+    const shareTrack = element("i", undefined, "report-share-bar");
+    const shareFill = element("b");
+    shareFill.style.width = `${Math.max(2, Math.round(share * 1000) / 10)}%`;
+    shareFill.style.backgroundColor = color;
+    shareTrack.append(shareFill);
+    shareWrap.append(shareText, shareTrack);
+    shareCell.append(shareWrap);
     const avg = element("td", format(Math.round(m.tokens / m.activeDays)));
     avg.title = `${exact(m.tokens)} Token / ${m.activeDays} 天有记录`;
     row.append(
       nameCell,
       tokens,
-      element("td", percent(share)),
+      shareCell,
       avg,
       element("td", m.last || "—"),
     );
@@ -363,6 +464,7 @@ function refreshTrend() {
   dailyChart(summary, "model", null, {
     host: "report-trend",
     legendHost: "report-trend-legend",
+    tooltipHost: "report-trend-tip",
     colorFor: (name) => colors.get(name),
     filter: state.trendModel,
     valueLabels: true,
@@ -426,13 +528,28 @@ export function pointLabelIndexes(slots, width) {
   return kept;
 }
 
-export function hourlyChart(host, slots) {
+export function hourlyChart(host, slots, tipHost = null) {
+  if (tipHost) tipHost.hidden = true;
   const root = svg("svg", {
     viewBox: "0 0 800 217",
     role: "img",
     "aria-label": "近 24 小时用量趋势",
   });
   host.replaceChildren(root);
+  const defs = svg("defs");
+  const grad = svg("linearGradient", {
+    id: "hourly-token-grad",
+    x1: "0",
+    y1: "0",
+    x2: "0",
+    y2: "1",
+  });
+  grad.append(
+    svg("stop", { offset: "0%", "stop-color": "#ce7a26", "stop-opacity": "0.24" }),
+    svg("stop", { offset: "100%", "stop-color": "#ce7a26", "stop-opacity": "0.01" }),
+  );
+  defs.append(grad);
+  root.append(defs);
   const maxTokens = axisMax(Math.max(1, ...slots.map((s) => s.tokens)));
   for (let i = 0; i <= 4; i++) {
     const y = HOURLY_BOTTOM - (i * (HOURLY_BOTTOM - HOURLY_TOP)) / 4;
@@ -471,6 +588,14 @@ export function hourlyChart(host, slots) {
       ),
     );
   }
+  const tokenPts = slots.map((s, i) => [round1(x(i)), round1(tokenY(s.tokens))]);
+  if (slots.some((s) => s.tokens > 0)) {
+    const areaD =
+      `M ${tokenPts[0][0]} ${HOURLY_BOTTOM} L ` +
+      tokenPts.map(([px, py]) => `${px} ${py}`).join(" L ") +
+      ` L ${tokenPts[tokenPts.length - 1][0]} ${HOURLY_BOTTOM} Z`;
+    root.append(svg("path", { d: areaD, fill: "url(#hourly-token-grad)" }));
+  }
   const points = (getter) =>
     slots
       .map((slot, i) => (getter(slot) === null ? null : `${x(i)},${getter(slot)}`))
@@ -488,6 +613,7 @@ export function hourlyChart(host, slots) {
         fill: "none",
         stroke: "#3576b7",
         "stroke-width": 2,
+        "stroke-dasharray": "5 3",
         "stroke-linejoin": "round",
       }),
     );
@@ -497,10 +623,121 @@ export function hourlyChart(host, slots) {
         points: points((s) => tokenY(s.tokens)),
         fill: "none",
         stroke: "#ce7a26",
-        "stroke-width": 2,
+        "stroke-width": 2.2,
         "stroke-linejoin": "round",
       }),
     );
+  const crosshair = svg("line", {
+    x1: HOURLY_LEFT,
+    x2: HOURLY_LEFT,
+    y1: HOURLY_TOP,
+    y2: HOURLY_BOTTOM,
+    stroke: "#8aa198",
+    "stroke-width": 1,
+    "stroke-dasharray": "3 3",
+    visibility: "hidden",
+  });
+  root.append(crosshair);
+  const shareDots = [];
+  const tokenDots = [];
+  slots.forEach((slot, i) => {
+    const sDot = slot.cacheShare !== null
+      ? svg("circle", {
+          cx: x(i),
+          cy: shareY(slot.cacheShare),
+          r: 3.5,
+          fill: "#3576b7",
+          stroke: "#ffffff",
+          "stroke-width": 1.5,
+        })
+      : null;
+    if (sDot) root.append(sDot);
+    shareDots.push(sDot);
+    const tDot = slot.tokens
+      ? svg("circle", {
+          cx: x(i),
+          cy: tokenY(slot.tokens),
+          r: 3.5,
+          fill: "#ce7a26",
+          stroke: "#ffffff",
+          "stroke-width": 1.5,
+        })
+      : null;
+    if (tDot) root.append(tDot);
+    tokenDots.push(tDot);
+  });
+  // 点标注防重叠：先落 Token 标注，再落缓存占比标注；按真实文本对齐区间检测碰撞，绝不叠字。
+  const labels = pointLabelIndexes(slots, HOURLY_RIGHT - HOURLY_LEFT);
+  const firstData = labels[0];
+  const lastData = labels[labels.length - 1];
+  const xSpan = (px, anchor, width = 56) =>
+    anchor === "start"
+      ? [px, px + width]
+      : anchor === "end"
+        ? [px - width, px]
+        : [px - width / 2, px + width / 2];
+  const placedBoxes = [];
+  const collides = (px, py, anchor) => {
+    const [x0, x1] = xSpan(px, anchor);
+    return placedBoxes.some(
+      ([bx0, bx1, by]) => x0 < bx1 + 4 && x1 + 4 > bx0 && Math.abs(py - by) < 22,
+    );
+  };
+  for (const i of labels) {
+    const slot = slots[i];
+    const px = x(i);
+    let py = Math.max(HOURLY_TOP + 10, tokenY(slot.tokens) - 9);
+    if (slot.cacheShare !== null) {
+      const sy = shareY(slot.cacheShare);
+      if (Math.abs(py - sy) < 13) {
+        const above = sy - 11;
+        py = above >= HOURLY_TOP + 10 ? above : Math.min(HOURLY_BOTTOM - 6, tokenY(slot.tokens) + 16);
+      }
+    }
+    const anchor = i === firstData ? "start" : i === lastData ? "end" : "middle";
+    const [bx0, bx1] = xSpan(px, anchor);
+    placedBoxes.push([bx0, bx1, py]);
+    root.append(
+      svg(
+        "text",
+        {
+          "text-anchor": anchor,
+          class: "hourly-point-label",
+          fill: "#8e4a0c",
+          x: px,
+          y: py,
+        },
+        format(slot.tokens),
+      ),
+    );
+  }
+  for (const i of labels) {
+    const slot = slots[i];
+    if (slot.cacheShare === null) continue;
+    const px = x(i);
+    const baseY = shareY(slot.cacheShare);
+    const anchor = i === firstData ? "start" : i === lastData ? "end" : "middle";
+    const candidates = [baseY + 16, baseY - 10].filter(
+      (cy) => cy >= HOURLY_TOP + 10 && cy <= HOURLY_BOTTOM - 4,
+    );
+    const chosenY = candidates.find((cy) => !collides(px, cy, anchor));
+    if (chosenY === undefined) continue;
+    const [bx0, bx1] = xSpan(px, anchor, 42);
+    placedBoxes.push([bx0, bx1, chosenY]);
+    root.append(
+      svg(
+        "text",
+        {
+          "text-anchor": anchor,
+          class: "hourly-point-label",
+          fill: "#265c94",
+          x: px,
+          y: chosenY,
+        },
+        `${Math.round(slot.cacheShare * 100)}%`,
+      ),
+    );
+  }
   slots.forEach((slot, i) => {
     const info = [
       slot.label,
@@ -511,66 +748,61 @@ export function hourlyChart(host, slots) {
     ]
       .filter(Boolean)
       .join(" · ");
-    const hit = svg("circle", {
-      cx: x(i),
-      cy: HOURLY_BOTTOM,
-      r: 14,
+    const hit = svg("rect", {
+      x: Math.max(HOURLY_LEFT - step / 2, x(i) - step / 2),
+      y: HOURLY_TOP,
+      width: step,
+      height: HOURLY_BOTTOM - HOURLY_TOP,
       fill: "transparent",
     });
     hit.setAttribute("aria-label", info);
     hit.append(svg("title", {}, info));
-    root.append(hit);
-    if (slot.cacheShare !== null)
-      root.append(
-        svg("circle", {
-          cx: x(i),
-          cy: shareY(slot.cacheShare),
-          r: 3.5,
-          fill: "#3576b7",
-          stroke: "#ffffff",
-          "stroke-width": 1.5,
-        }),
-      );
-    if (slot.tokens)
-      root.append(
-        svg("circle", {
-          cx: x(i),
-          cy: tokenY(slot.tokens),
-          r: 3.5,
-          fill: "#ce7a26",
-          stroke: "#ffffff",
-          "stroke-width": 1.5,
-        }),
-      );
-  });
-  // 点标注：Token 标点上方、缓存占比标点下方；首末点向内锚定，不探出绘图区。
-  const labels = pointLabelIndexes(slots, HOURLY_RIGHT - HOURLY_LEFT);
-  const firstData = labels[0];
-  const lastData = labels[labels.length - 1];
-  for (const i of labels) {
-    const slot = slots[i];
-    const anchor = i === firstData ? "start" : i === lastData ? "end" : "middle";
-    const attrs = {
-      "text-anchor": anchor,
-      class: "hourly-point-label",
-      fill: "#53645f",
+    hit.onmouseenter = () => {
+      crosshair.setAttribute("x1", x(i));
+      crosshair.setAttribute("x2", x(i));
+      crosshair.setAttribute("visibility", "visible");
+      if (shareDots[i]) shareDots[i].setAttribute("r", "5");
+      if (tokenDots[i]) tokenDots[i].setAttribute("r", "5");
+      if (tipHost) {
+        const nodes = [];
+        const head = element("div", slot.hour || slot.label, "tip-title");
+        const total = element("strong", `${exact(slot.tokens)} Token`, "tip-total");
+        nodes.push(head, total);
+        if (slot.cacheShare !== null) {
+          const row = element("div", undefined, "tip-row");
+          const dot = element("i");
+          dot.style.backgroundColor = "#3576b7";
+          row.append(dot, element("span", "缓存占比"), element("b", `${Math.round(slot.cacheShare * 100)}%`));
+          nodes.push(row);
+        }
+        if (slot.clients.length) {
+          const meta = element(
+            "div",
+            `工具：${slot.clients.map((c) => CLIENTS[c] || c).join("、")}`,
+            "tip-meta",
+          );
+          nodes.push(meta);
+        }
+        if (slot.models.length) {
+          nodes.push(element("div", `模型：${slot.models.join("、")}`, "tip-meta"));
+        }
+        tipHost.replaceChildren(...nodes);
+        tipHost.hidden = false;
+        const leftPct = Math.min(82, Math.max(18, (x(i) / 800) * 100));
+        tipHost.style.left = `${leftPct}%`;
+        const anchorY = slot.tokens ? tokenY(slot.tokens) : HOURLY_BOTTOM - 40;
+        tipHost.style.top = `${Math.max(8, Math.round((anchorY / 217) * (host.clientHeight || 200)) - 12)}px`;
+        tipHost.classList.toggle("align-right", leftPct > 72);
+      }
     };
-    root.append(
-      svg(
-        "text",
-        { ...attrs, x: x(i), y: tokenY(slot.tokens) - 8 },
-        format(slot.tokens),
-      ),
-    );
-    if (slot.cacheShare !== null)
-      root.append(
-        svg(
-          "text",
-          { ...attrs, x: x(i), y: shareY(slot.cacheShare) + 16 },
-          `${Math.round(slot.cacheShare * 100)}%`,
-        ),
-      );
-  }
+    hit.onmouseleave = () => {
+      crosshair.setAttribute("visibility", "hidden");
+      if (shareDots[i]) shareDots[i].setAttribute("r", "3.5");
+      if (tokenDots[i]) tokenDots[i].setAttribute("r", "3.5");
+      if (tipHost) tipHost.hidden = true;
+    };
+    root.append(hit);
+  });
 }
 
 // 活跃热力图：与总览页同一份样式类与 level 分档；固定 90 天窗口、不随报表
@@ -630,9 +862,10 @@ function renderHourly(current) {
   if (!hourly.hasData) {
     $("report-hourly").replaceChildren();
     $("report-hourly-legend").replaceChildren();
+    $("report-hourly-tip").hidden = true;
     return;
   }
-  hourlyChart($("report-hourly"), hourly.slots);
+  hourlyChart($("report-hourly"), hourly.slots, $("report-hourly-tip"));
   $("report-hourly-legend").replaceChildren(
     (() => {
       const item = element("span");
@@ -653,8 +886,51 @@ function renderHourly(current) {
 
 function setTrendModel(name) {
   state.trendModel = name;
+  renderCards(latest);
+  renderDonuts();
   renderTable();
   refreshTrend();
+}
+
+const BUCKET_ORDER = ["cache_read", "cache_write", "input", "output", "reasoning"];
+function renderBuckets() {
+  const host = $("report-buckets");
+  host.replaceChildren();
+  const totalAll = BUCKET_ORDER.reduce((sum, f) => sum + summary.buckets[f], 0);
+  if (!totalAll) {
+    host.append(element("p", "当前范围暂无分项记录。", "empty"));
+    return;
+  }
+  for (const f of BUCKET_ORDER) {
+    const val = summary.buckets[f];
+    const ratio = totalAll ? val / totalAll : 0;
+    const excluded = !state.includeCache && f.startsWith("cache_");
+    const unavailable = summary.unavailable?.includes(f);
+    const row = element("div", undefined, "report-bucket-item" + (excluded ? " excluded" : ""));
+    const head = element("div", undefined, "report-bucket-head");
+    const label = element("span", FIELD_LABELS[f], `bucket-label bucket-${f}`);
+    const valEl = element(
+      "b",
+      excluded
+        ? "未计入"
+        : unavailable
+          ? val
+            ? `${format(val)}*`
+            : "未完整提供"
+          : format(val),
+    );
+    valEl.title = `${exact(val)} Token（占全部记录 ${percent(ratio)}）`;
+    const pctEl = element("small", percent(ratio));
+    const right = element("span", undefined, "report-bucket-vals");
+    right.append(valEl, pctEl);
+    head.append(label, right);
+    const bar = element("div", undefined, "report-bucket-track");
+    const fill = element("div", undefined, `report-bucket-fill segment-${f}`);
+    fill.style.width = `${Math.max(val ? 2 : 0, Math.round(ratio * 1000) / 10)}%`;
+    bar.append(fill);
+    row.append(head, bar);
+    host.append(row);
+  }
 }
 
 // 缓存占比迷你趋势：多日时渲染逐日面积折线；单日（如今日档）时渲染命中比例条。
@@ -668,54 +944,71 @@ function renderCacheSparkline() {
   if (points.length < 2) {
     if (summary.cacheRatio === null) return;
     const cacheSum = summary.buckets.cache_read + summary.buckets.cache_write;
+    const totalAll = cacheSum + summary.buckets.input + summary.buckets.output + summary.buckets.reasoning;
     const track = element("div", undefined, "report-cache-track");
     const fill = element("div", undefined, "report-cache-fill");
     fill.style.width = `${Math.min(100, Math.round(summary.cacheRatio * 1000) / 10)}%`;
     track.append(fill);
     const meta = element(
       "span",
-      `缓存 ${format(cacheSum)} · 总计 ${format(cacheSum + summary.buckets.input + summary.buckets.output + summary.buckets.reasoning)}`,
+      `缓存 ${format(cacheSum)} / 总计 ${format(totalAll)}`,
       "sparkline-note",
     );
     host.append(track, meta);
     return;
   }
-  const W = 260;
-  const H = 56;
+  const W = 320;
+  const H = 64;
   const minR = Math.round(Math.min(...points) * 100);
   const maxR = Math.round(Math.max(...points) * 100);
   const root = svg("svg", {
     viewBox: `0 0 ${W} ${H}`,
+    preserveAspectRatio: "none",
     role: "img",
     "aria-label": `缓存占比逐日趋势，区间 ${minR}% 至 ${maxR}%`,
   });
-  const step = (W - 12) / (days.length - 1 || 1);
+  const step = (W - 8) / (days.length - 1 || 1);
+  const minVal = Math.min(...points);
+  const maxVal = Math.max(...points);
+  const span = maxVal - minVal;
+  const lo = span < 0.04 ? Math.max(0, minVal - 0.15) : Math.max(0, minVal - span * 0.25);
+  const hi = span < 0.04 ? Math.min(1, maxVal + 0.08) : Math.min(1, maxVal + span * 0.2);
   const coords = [];
   days.forEach((d, i) => {
     if (d.cacheRatio === null) return;
-    coords.push([round1(6 + i * step), round1(H - 6 - (H - 12) * d.cacheRatio)]);
+    const norm = hi > lo ? (d.cacheRatio - lo) / (hi - lo) : 0.5;
+    coords.push([round1(4 + i * step), round1(H - 8 - (H - 18) * norm)]);
   });
   const first = coords[0];
   const last = coords[coords.length - 1];
   const area = `M ${first[0]} ${H - 4} L ${coords.map(([px, py]) => `${px} ${py}`).join(" L ")} L ${last[0]} ${H - 4} Z`;
   root.append(
-    svg("path", { d: area, fill: "#3576b718" }),
+    svg("line", {
+      x1: 4,
+      x2: W - 4,
+      y1: round1(H / 2),
+      y2: round1(H / 2),
+      stroke: "#e2ebe6",
+      "stroke-dasharray": "3 3",
+      "vector-effect": "non-scaling-stroke",
+    }),
+    svg("path", { d: area, fill: "#3576b71c" }),
     svg("polyline", {
       points: coords.map(([px, py]) => `${px},${py}`).join(" "),
       fill: "none",
       stroke: "#3576b7",
-      "stroke-width": 1.8,
+      "stroke-width": 2,
+      "vector-effect": "non-scaling-stroke",
       "stroke-linejoin": "round",
     }),
-    svg("circle", { cx: last[0], cy: last[1], r: 3, fill: "#3576b7", stroke: "#ffffff", "stroke-width": 1.2 }),
   );
   host.append(
-    root,
     element(
       "span",
-      `${rangeLabel()}逐日波动 · ${minR === maxR ? `${maxR}%` : `${minR}%–${maxR}%`}`,
+      `${rangeLabel()}缓存占比波动 · ${minR === maxR ? `${maxR}%` : `${minR}%–${maxR}%`}`,
       "sparkline-note",
     ),
+    root,
   );
 }
 
@@ -751,6 +1044,7 @@ export function renderReport(current) {
     summary.cacheRatio === null
       ? "—"
       : percent(summary.cacheRatio);
+  renderBuckets();
   renderCacheSparkline();
 }
 
@@ -779,6 +1073,9 @@ export function initReportControls() {
   $("report-cache").onchange = (event) => {
     state.includeCache = event.target.checked;
     invalidate();
+  };
+  $("report-model-chip").onclick = () => {
+    if (state.trendModel) setTrendModel("");
   };
   return selectControl;
 }

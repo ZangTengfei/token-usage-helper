@@ -127,13 +127,12 @@ test("pointLabelIndexes thins dense series but always keeps first and last data 
   assert.deepEqual(pointLabelIndexes(small, 640), [0, 1, 2]);
 });
 
-test("valueLabelMode degrades inline to vertical to peak as days grow", () => {
+test("valueLabelMode degrades inline to peak cleanly without rotated labels", () => {
   assert.equal(valueLabelMode(0), "none");
   assert.equal(valueLabelMode(1), "inline");
-  assert.equal(valueLabelMode(12), "inline");
-  assert.equal(valueLabelMode(13), "vertical");
-  assert.equal(valueLabelMode(30), "vertical");
-  assert.equal(valueLabelMode(31), "peak");
+  assert.equal(valueLabelMode(7), "inline");
+  assert.equal(valueLabelMode(8), "peak");
+  assert.equal(valueLabelMode(30), "peak");
   assert.equal(valueLabelMode(90), "peak");
 });
 

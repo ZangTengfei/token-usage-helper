@@ -14,6 +14,16 @@ const short = new Intl.NumberFormat("zh-CN", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
+const exact = (n) => new Intl.NumberFormat("zh-CN").format(n);
+const STEP_LADDER = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+function niceAxisMax(peak) {
+  if (!(peak > 0)) return 4;
+  const raw = peak / 4;
+  const pow = 10 ** Math.floor(Math.log10(raw));
+  const norm = raw / pow;
+  const step = STEP_LADDER.find((item) => item >= norm - 1e-9) ?? 10;
+  return step * pow * 4;
+}
 const left = 63,
   right = 740,
   top = 28,
@@ -80,17 +90,30 @@ function legend(host, names) {
     }),
   );
 }
-// 柱顶标注三级降级（Agent2API 报表 trend 同款语义）：
-// 柱多且窄时横排放不下——先换竖排，再挤就只标峰值。
+// 柱顶标注降级：≤7 天在柱顶水平标注，>7 天仅标峰值柱，彻底告别杂乱竖排标签。
 export function valueLabelMode(dayCount) {
   if (!(dayCount > 0)) return "none";
-  if (dayCount <= 12) return "inline";
-  if (dayCount <= 30) return "vertical";
+  if (dayCount <= 7) return "inline";
   return "peak";
 }
 
+function showTooltip(tip, host, svgX, svgY, htmlBuilder) {
+  if (!tip) return;
+  tip.replaceChildren(...htmlBuilder());
+  tip.hidden = false;
+  const hostWidth = host.clientWidth || 760;
+  const leftPct = Math.min(82, Math.max(18, (svgX / 800) * 100));
+  tip.style.left = `${leftPct}%`;
+  tip.style.top = `${Math.max(8, Math.round((svgY / 217) * (host.clientHeight || 200)) - 10)}px`;
+  tip.classList.toggle("align-right", leftPct > 72 && hostWidth > 420);
+}
+
+function hideTooltip(tip) {
+  if (tip) tip.hidden = true;
+}
+
 // 堆叠柱状图。options 可省略（总览页用法）；报表页通过 options 传宿主容器、
-// 按名取色、单模型筛选与柱顶标注（valueLabels）。selectDay 不传时柱子只作展示、不可点。
+// 按名取色、单模型筛选、柱顶标注（valueLabels）与悬浮 Tooltip（tooltipHost）。
 export function dailyChart(report, dimension, selectDay, options = {}) {
   const host =
     typeof options.host === "string"
@@ -100,6 +123,11 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
     typeof options.legendHost === "string"
       ? document.getElementById(options.legendHost)
       : (options.legendHost ?? document.getElementById("daily-stack-legend"));
+  const tipHost =
+    typeof options.tooltipHost === "string"
+      ? document.getElementById(options.tooltipHost)
+      : options.tooltipHost;
+  hideTooltip(tipHost);
   const colorFor = options.colorFor;
   const filter = options.filter || "";
   const key = dimension === "model" ? "models" : "tools";
@@ -141,21 +169,31 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
     }
     return values;
   });
-  const max = Math.max(...perDay.map((v) => v.reduce((a, b) => a + b, 0)));
+  const rawMax = Math.max(...perDay.map((v) => v.reduce((a, b) => a + b, 0)));
+  const max = options.valueLabels ? niceAxisMax(rawMax * 1.08) : rawMax;
   axis(root, max);
   const step = (right - left) / report.days.length;
-  const barWidth = Math.min(44, step * 0.72);
+  const barWidth = Math.min(48, Math.max(4, step * 0.68));
   const labelMode = options.valueLabels ? valueLabelMode(report.days.length) : "none";
   const sums = perDay.map((v) => v.reduce((a, b) => a + b, 0));
   const peakIndex = sums.reduce(
     (best, sum, i) => (sum > (sums[best] || 0) ? i : best),
     0,
   );
+  const dayGroups = [];
+  const highlightDay = (activeIdx) => {
+    dayGroups.forEach((g, idx) => {
+      g.style.opacity = activeIdx < 0 || idx === activeIdx ? "1" : "0.42";
+    });
+  };
   report.days.forEach((day, i) => {
     const values = perDay[i];
     const x = left + (i + 0.5) * step;
     let y = bottom;
-    const group = svg("g", selectDay ? { tabindex: 0, role: "button" } : {});
+    const group = svg("g", {
+      class: "trend-bar-group",
+      ...(selectDay ? { tabindex: 0, role: "button" } : {}),
+    });
     pointInfo(
       group,
       [
@@ -166,6 +204,29 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
         ),
       ].join(" · "),
     );
+    const hoverGuide = svg("rect", {
+      x: x - Math.max(barWidth / 2 + 3, step * 0.42),
+      y: top,
+      width: Math.min(step, Math.max(barWidth + 6, step * 0.84)),
+      height: bottom - top,
+      rx: 6,
+      fill: "#0b85520d",
+      class: "trend-hover-guide",
+    });
+    hoverGuide.style.opacity = "0";
+    group.append(hoverGuide);
+    if (report.days.length === 1) {
+      group.append(
+        svg("rect", {
+          x: x - barWidth / 2,
+          y: top,
+          width: barWidth,
+          height: bottom - top,
+          rx: 6,
+          fill: "#f3f7f5",
+        }),
+      );
+    }
     group.append(
       svg("rect", {
         x: x - step / 2,
@@ -175,22 +236,27 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
         fill: "transparent",
       }),
     );
+    const nonZeroIndexes = values
+      .map((n, j) => (n > 0 ? j : -1))
+      .filter((j) => j >= 0);
+    const topSegment = nonZeroIndexes[nonZeroIndexes.length - 1];
     values.forEach((n, j) => {
       if (!n) return;
-      const h = ((bottom - top) * n) / max;
+      const h = Math.max(1.5, ((bottom - top) * n) / max);
       y -= h;
+      const isTop = j === topSegment;
       group.append(
         svg("rect", {
           x: x - barWidth / 2,
           y,
           width: barWidth,
           height: h,
-          rx: 2,
+          rx: isTop ? Math.min(4, barWidth / 4) : 0,
           fill: colorOf(names[j], j),
         }),
       );
     });
-    // 柱顶标注：横排/竖排/只标峰值（三级降级），零值柱不标。
+    // 柱顶标注：≤7 天横排，>7 天仅峰值；带微胶囊底色，视觉更利落。
     const sum = sums[i];
     if (labelMode !== "none" && sum > 0) {
       const text = short.format(sum);
@@ -200,32 +266,52 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
             "text",
             {
               x,
-              y: y - 4,
+              y: Math.max(top - 6, y - 6),
               "text-anchor": "middle",
-              fill: "#53645f",
+              fill: "#31413c",
               "font-size": 11,
+              "font-weight": 600,
               class: "trend-value-label",
-            },
-            text,
-          ),
-        );
-      } else if (labelMode === "vertical") {
-        group.append(
-          svg(
-            "text",
-            {
-              x,
-              y: y - 4,
-              "text-anchor": "middle",
-              fill: "#53645f",
-              "font-size": 10,
-              class: "trend-value-label",
-              transform: `rotate(-90 ${x} ${y - 4})`,
             },
             text,
           ),
         );
       }
+    }
+    if (tipHost) {
+      group.onmouseenter = () => {
+        highlightDay(i);
+        hoverGuide.style.opacity = "1";
+        showTooltip(tipHost, host, x, Math.min(y, bottom - 28), () => {
+          const nodes = [];
+          const head = document.createElement("div");
+          head.className = "tip-title";
+          head.textContent = day.date;
+          const total = document.createElement("strong");
+          total.className = "tip-total";
+          total.textContent = day.known ? `${exact(sum)} Token` : "无记录";
+          nodes.push(head, total);
+          values.forEach((n, j) => {
+            if (!n) return;
+            const row = document.createElement("div");
+            row.className = "tip-row";
+            const dot = document.createElement("i");
+            dot.style.backgroundColor = colorOf(names[j], j);
+            const labelEl = document.createElement("span");
+            labelEl.textContent = names[j];
+            const valEl = document.createElement("b");
+            valEl.textContent = short.format(n);
+            row.append(dot, labelEl, valEl);
+            nodes.push(row);
+          });
+          return nodes;
+        });
+      };
+      group.onmouseleave = () => {
+        highlightDay(-1);
+        hoverGuide.style.opacity = "0";
+        hideTooltip(tipHost);
+      };
     }
     if (selectDay) {
       group.onclick = () => selectDay(day.date);
@@ -236,6 +322,7 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
         }
       };
     }
+    dayGroups.push(group);
     root.append(group);
     if (
       i === report.days.length - 1 ||

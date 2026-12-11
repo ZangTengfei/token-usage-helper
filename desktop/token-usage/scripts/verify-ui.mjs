@@ -223,12 +223,14 @@ try {
   assert.match(await page.locator("#report-trend svg").getAttribute("aria-label"), /每日 Token 用量/);
   await page.locator("#report-models tr").first().click();
   assert.match(await page.locator("#report-trend-subtitle").innerText(), /^codex-fixture · 近 30 天/);
+  assert.equal(await page.locator("#report-model-chip").isVisible(), true);
   assert.equal(
     await page.locator("#report-models tr.selected td").first().innerText(),
     "codex-fixture",
   );
-  await page.locator("#report-models tr").first().click();
+  await page.locator("#report-model-chip").click();
   assert.match(await page.locator("#report-trend-subtitle").innerText(), /^全部模型 · 近 30 天/);
+  assert.equal(await page.locator("#report-model-chip").isVisible(), false);
   // 每日趋势柱顶标注 + 缓存占比迷你趋势（30 天档内断言；切到「今日」后
   // 单日无折线，sparkline 正确隐藏）
   assert.ok(
@@ -238,6 +240,8 @@ try {
     await page.locator("#report-cache-sparkline svg polyline").count(),
     1,
   );
+  assert.equal(await page.locator("#report-buckets .report-bucket-item").count(), 5);
+  await page.screenshot({ path: join(output, "05-report-30d.png"), fullPage: true });
   await page.locator("[data-report-range='today']").click();
   const reportToday = reportSummary(snapshot, { range: "today", includeCache: true });
   assert.equal(await page.locator("#report-total").innerText(), compact(reportToday.total));
