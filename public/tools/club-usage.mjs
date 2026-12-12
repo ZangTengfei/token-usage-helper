@@ -1531,8 +1531,9 @@ export async function collect(
     await rm(directory, { recursive: true, force: true });
   }
 }
-export async function upload(cfg, snapshot) {
-  const response = await fetch(
+export async function upload(cfg, snapshot, fetchImpl = fetch) {
+  const { hours: _hours, ...uploadSnapshot } = snapshot;
+  const response = await fetchImpl(
     `${validateSite(cfg.site)}/api/token-usage/sync`,
     {
       method: "POST",
@@ -1542,7 +1543,7 @@ export async function upload(cfg, snapshot) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${cfg.token}`,
       },
-      body: JSON.stringify(snapshot),
+      body: JSON.stringify(uploadSnapshot),
     },
   );
   let data;

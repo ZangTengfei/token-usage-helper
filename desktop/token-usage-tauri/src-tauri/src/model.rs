@@ -114,6 +114,11 @@ pub struct Snapshot {
     pub hours: Vec<HourRow>,
 }
 impl Snapshot {
+    pub fn for_upload(&self) -> Self {
+        let mut upload = self.clone();
+        upload.hours.clear();
+        upload
+    }
     pub fn validate(&self) -> Result<(), String> {
         let mut keys = BTreeSet::new();
         if self.version != 1
@@ -577,5 +582,23 @@ mod tests {
         let result = serde_json::to_string(&s).unwrap();
         assert!(!result.contains("SECRET"));
         assert!(!result.contains("PLAINTEXT"));
+    }
+    #[test]
+    fn for_upload_omits_hours_without_mutating_local_snapshot() {
+        let mut s = normalize_graph(graph("codex")).unwrap();
+        s.hours = vec![HourRow {
+            hour: format!("{} 10:00", today()),
+            clients: vec!["codex".into()],
+            models: vec!["model".into()],
+            input: 100,
+            output: 30,
+            cache_read: 20,
+            cache_write: 0,
+        }];
+        let upload = s.for_upload();
+        let serialized = serde_json::to_value(&upload).unwrap();
+        assert!(serialized.get("hours").is_none());
+        assert_eq!(serialized["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(s.hours.len(), 1);
     }
 }

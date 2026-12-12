@@ -580,7 +580,7 @@ impl Store {
         match self
             .request(
                 "/api/token-usage/sync",
-                Some(serde_json::to_value(snapshot).map_err(|_| "统计格式无效。")?),
+                Some(serde_json::to_value(snapshot.for_upload()).map_err(|_| "统计格式无效。")?),
                 token.as_deref(),
                 reqwest::Method::POST,
             )

@@ -101,6 +101,7 @@ const server = createServer(async (req, res) => {
       }
     } else if (req.url === "/api/token-usage/sync") {
       assert.equal(hash(req.headers.authorization.slice(7)), pairing.tokenHash);
+      assert.equal(Object.hasOwn(body, "hours"), false);
       assert.ok(body.rows.length > 0);
       assert.ok(
         body.rows.every(

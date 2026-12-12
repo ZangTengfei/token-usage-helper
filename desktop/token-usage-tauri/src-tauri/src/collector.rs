@@ -526,6 +526,25 @@ pub(crate) async fn collect_with_options(
     }
     batch_result?;
 
+    if clients.iter().any(|c| c == "antigravity") {
+        if let Some(source_home) = user_home() {
+            let cli_home = if home.is_none() {
+                std::env::var_os("GEMINI_CLI_HOME").map(PathBuf::from)
+            } else {
+                None
+            };
+            let (ag_rows, ag_hours) = tokio::task::spawn_blocking(move || {
+                crate::antigravity::collect_fallback(&source_home, cli_home.as_deref())
+            })
+            .await
+            .map_err(|_| String::from("无法读取 Antigravity 会话记录。"))?;
+            crate::antigravity::merge_rows(&mut rows, ag_rows);
+            if !ag_hours.is_empty() {
+                collected_hours.push(ag_hours);
+            }
+        }
+    }
+
     rows.sort_by(|a, b| (&a.date, &a.client, &a.model).cmp(&(&b.date, &b.client, &b.model)));
     let snapshot = Snapshot {
         version: 1,
