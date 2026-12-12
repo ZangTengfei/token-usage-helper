@@ -22,7 +22,7 @@ try {
       sources: Object.fromEntries(
         Object.keys(CLIENTS).map((id) => [
           id,
-          ["zcode", "teleagent", "qoder", "kiro", "penguin"].includes(id),
+          ["zcode", "teleagent", "qoder", "kiro", "penguin", "stepcode"].includes(id),
         ]),
       ),
     }),
@@ -46,13 +46,13 @@ try {
   const state = await page.evaluate(() => window.clubUsage.state());
   assert.ok(state.snapshot, state.message);
   assert.equal(state.snapshot.collector, "club-usage@1");
-  assert.equal(state.snapshot.rows.length, 8);
+  assert.equal(state.snapshot.rows.length, 9);
   const sdk = state.snapshot.rows.find(row => row.model === "qoder-sdk");
   assert.equal(sdk.input, 10);
   assert.equal(sdk.cache_read, 200);
   const view = page;
   await view.locator("nav button[data-view=sources]").click();
-  for (const id of ["zcode", "teleagent", "qoder", "kiro", "penguin"]) {
+  for (const id of ["zcode", "teleagent", "qoder", "kiro", "penguin", "stepcode"]) {
     assert.equal(await view.locator("#source-" + id).isChecked(), true);
     await view.locator("#source-" + id).press("Space");
     assert.equal(

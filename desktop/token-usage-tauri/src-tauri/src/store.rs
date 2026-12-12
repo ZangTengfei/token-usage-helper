@@ -41,6 +41,7 @@ pub struct Store {
     fixture_home: Option<PathBuf>,
     service: String,
     client: reqwest::Client,
+    direct: reqwest::Client,
 }
 #[derive(Debug)]
 pub struct ApiError {
@@ -201,6 +202,14 @@ impl Store {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|_| "无法初始化网络。")?,
+            // A stale HTTP_PROXY/HTTPS_PROXY in the launch environment (for example
+            // a VPN app that is not running) would otherwise fail every request.
+            direct: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .no_proxy()
+                .build()
+                .map_err(|_| "无法初始化网络。")?,
         };
         store.save()?;
         Ok(store)
@@ -285,17 +294,26 @@ impl Store {
         method: reqwest::Method,
     ) -> Result<Value, ApiError> {
         let site = self.inner.lock().unwrap().settings.site.clone();
-        let mut request = self.client.request(method, format!("{site}{path}"));
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.map_err(|_| ApiError {
-            status: 0,
-            message: "暂时无法连接社区，请检查网络后重试。".into(),
-        })?;
+        let url = format!("{site}{path}");
+        let send = |client: &reqwest::Client| {
+            let mut request = client.request(method.clone(), &url);
+            if let Some(body) = &body {
+                request = request.json(body);
+            }
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            request.send()
+        };
+        let response = match send(&self.client).await {
+            Ok(response) => response,
+            // The configured proxy may be unreachable (e.g. a proxy app that is not
+            // running). Retry once without it so uploads do not fail needlessly.
+            Err(_) => send(&self.direct).await.map_err(|_| ApiError {
+                status: 0,
+                message: "暂时无法连接社区，请检查网络后重试。".into(),
+            })?,
+        };
         let status = response.status();
         let value: Value = response.json().await.map_err(|_| ApiError {
             status: status.as_u16(),

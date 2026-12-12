@@ -180,7 +180,17 @@ pub fn hours_from_json(value: &Value) -> Vec<HourRow> {
                 &mut item.models
             };
             for name in entry[key].as_array().unwrap_or(&Vec::new()) {
-                let name = name.as_str().unwrap_or("").trim().to_string();
+                let raw = name.as_str().unwrap_or("").trim();
+                let name = if key == "clients" {
+                    match raw {
+                        "antigravity-cli" | "antigravity-extension" => "antigravity",
+                        "micode" | "micode-desktop" | "mcode" => "mimocode",
+                        other => other,
+                    }
+                } else {
+                    raw
+                }
+                .to_string();
                 if !name.is_empty() && !target.contains(&name) {
                     target.push(name);
                 }
@@ -252,6 +262,7 @@ pub fn normalize_graph(graph: Value) -> Result<Snapshot, String> {
         for source in day["clients"].as_array().ok_or("缺少来源统计。")? {
             let client = match source["client"].as_str().ok_or("缺少来源。")? {
                 "antigravity-cli" | "antigravity-extension" => "antigravity",
+                "micode" | "micode-desktop" | "mcode" => "mimocode",
                 id => id,
             };
             let model = source["modelId"].as_str().ok_or("缺少模型。")?.trim();
@@ -497,6 +508,12 @@ mod tests {
             assert_eq!(
                 normalize_graph(graph(client)).unwrap().rows[0].client,
                 "antigravity"
+            );
+        }
+        for client in ["micode", "micode-desktop", "mcode"] {
+            assert_eq!(
+                normalize_graph(graph(client)).unwrap().rows[0].client,
+                "mimocode"
             );
         }
         assert!(normalize_graph(graph("unknown")).is_err());

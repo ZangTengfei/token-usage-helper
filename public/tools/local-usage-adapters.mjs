@@ -2,7 +2,7 @@
 import { readdir, stat, realpath, readFile } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
-import { join, basename } from "node:path";
+import { join, basename, dirname } from "node:path";
 const FIELDS = ["input", "output", "cache_read", "cache_write", "reasoning"];
 export const LOCAL_COLLECTOR = "club-usage@1";
 const optional = (u, names) =>
@@ -147,6 +147,127 @@ function penguinCounters(row) {
   unavailable.sort();
   return { ...values, unavailable };
 }
+// StepCode records input, output, cacheRead, cacheWrite, and reasoning in session JSONL.
+// Output includes reasoning tokens; reasoning is deducted from output to prevent double counting.
+function stepcodeCounters(u) {
+  if (!u || typeof u !== "object") return null;
+  const rawInput = u.input ?? u.input_tokens ?? u.prompt_tokens;
+  const rawOutput = u.output ?? u.output_tokens ?? u.completion_tokens;
+  const rawCacheRead = u.cacheRead ?? u.cache_read ?? u.cache_read_input_tokens;
+  const rawCacheWrite = u.cacheWrite ?? u.cache_write ?? u.cache_creation_input_tokens;
+  const rawReasoning = u.reasoning ?? u.reasoning_tokens ?? u.thinking;
+  const rawTotal = u.totalTokens ?? u.total ?? u.total_tokens;
+
+  const unavailable = [];
+  if (rawInput === undefined || rawInput === null) unavailable.push("input");
+  if (rawOutput === undefined || rawOutput === null) unavailable.push("output");
+  if (rawCacheRead === undefined || rawCacheRead === null) unavailable.push("cache_read");
+  if (rawCacheWrite === undefined || rawCacheWrite === null) unavailable.push("cache_write");
+  if (rawReasoning === undefined || rawReasoning === null) unavailable.push("reasoning");
+
+  const input = rawInput !== undefined && rawInput !== null ? number(rawInput) : 0;
+  let output = rawOutput !== undefined && rawOutput !== null ? number(rawOutput) : 0;
+  const cacheRead = rawCacheRead !== undefined && rawCacheRead !== null ? number(rawCacheRead) : 0;
+  const cacheWrite = rawCacheWrite !== undefined && rawCacheWrite !== null ? number(rawCacheWrite) : 0;
+  const reasoning = rawReasoning !== undefined && rawReasoning !== null ? number(rawReasoning) : 0;
+
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && reasoning === 0) {
+    return null;
+  }
+
+  if (rawReasoning !== undefined && rawReasoning !== null && rawOutput !== undefined && rawOutput !== null) {
+    if (reasoning > output) throw new Error("StepCode 推理分项超过输出总量。");
+    output -= reasoning;
+  }
+
+  if (rawTotal !== undefined && rawTotal !== null) {
+    const total = number(rawTotal);
+    const expected = input + output + cacheRead + cacheWrite + reasoning;
+    if (total !== expected) throw new Error("StepCode 总量与分项不一致。");
+  }
+
+  unavailable.sort();
+  return {
+    input,
+    output,
+    cache_read: cacheRead,
+    cache_write: cacheWrite,
+    reasoning,
+    ...(unavailable.length ? { unavailable } : {}),
+  };
+}
+// MiniMax Code records separate input, output, cacheRead/cache_read, cacheWrite/cache_write, and optional reasoning.
+function minimaxCounters(u) {
+  if (!u || typeof u !== "object") return null;
+  const rawInput = u.input ?? u.input_tokens ?? u.prompt_tokens;
+  const rawOutput = u.output ?? u.output_tokens ?? u.completion_tokens;
+  const rawCacheRead = u.cacheRead ?? u.cache_read ?? u.cache_read_tokens ?? u.cache_read_input_tokens;
+  const rawCacheWrite = u.cacheWrite ?? u.cache_write ?? u.cache_write_tokens ?? u.cache_creation_input_tokens;
+  const rawReasoning = u.reasoning ?? u.reasoning_tokens ?? u.thinking;
+  const rawTotal = u.totalTokens ?? u.total ?? u.total_tokens;
+
+  const unavailable = [];
+  if (rawInput === undefined || rawInput === null) unavailable.push("input");
+  if (rawOutput === undefined || rawOutput === null) unavailable.push("output");
+  if (rawCacheRead === undefined || rawCacheRead === null) unavailable.push("cache_read");
+  if (rawCacheWrite === undefined || rawCacheWrite === null) unavailable.push("cache_write");
+  if (rawReasoning === undefined || rawReasoning === null) unavailable.push("reasoning");
+
+  const input = rawInput !== undefined && rawInput !== null ? number(rawInput) : 0;
+  const output = rawOutput !== undefined && rawOutput !== null ? number(rawOutput) : 0;
+  const cacheRead = rawCacheRead !== undefined && rawCacheRead !== null ? number(rawCacheRead) : 0;
+  const cacheWrite = rawCacheWrite !== undefined && rawCacheWrite !== null ? number(rawCacheWrite) : 0;
+  const reasoning = rawReasoning !== undefined && rawReasoning !== null ? number(rawReasoning) : 0;
+
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0 && reasoning === 0) {
+    return null;
+  }
+
+  if (rawTotal !== undefined && rawTotal !== null) {
+    const total = number(rawTotal);
+    const expected = input + output + cacheRead + cacheWrite + reasoning;
+    if (total !== expected) throw new Error("MiniMax Code 总量与分项不一致。");
+  }
+
+  unavailable.sort();
+  return {
+    input,
+    output,
+    cache_read: cacheRead,
+    cache_write: cacheWrite,
+    reasoning,
+    ...(unavailable.length ? { unavailable } : {}),
+  };
+}
+// SenseTime Raccoon (office-raccoon) records promptTokens, completionTokens, and totalTokens.
+// Cache and reasoning buckets are not broken out unless explicitly recorded.
+function raccoonCounters(u) {
+  if (!u || typeof u !== "object") return null;
+  const rawInput = u.promptTokens ?? u.prompt_tokens ?? u.inputTokens ?? u.input_tokens;
+  const rawOutput = u.completionTokens ?? u.completion_tokens ?? u.outputTokens ?? u.output_tokens;
+  const rawCacheRead = u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? u.cachedTokens ?? u.cached_tokens;
+  const rawCacheWrite = u.cacheCreationTokens ?? u.cache_creation_input_tokens ?? u.cache_write_tokens;
+  const rawReasoning = u.reasoningTokens ?? u.reasoning_tokens;
+  const rawTotal = u.totalTokens ?? u.total_tokens ?? u.total;
+
+  if (rawInput === undefined || rawInput === null || rawOutput === undefined || rawOutput === null) return null;
+
+  const rawValues = [rawInput, rawOutput, rawCacheRead, rawCacheWrite, rawReasoning];
+  const unavailable = FIELDS.filter((_, i) => rawValues[i] === undefined || rawValues[i] === null);
+  const counts = rawValues.map((v) => (v === undefined || v === null ? 0 : number(v)));
+  if (!counts.some((v) => v > 0)) return null;
+
+  if (rawTotal !== undefined && rawTotal !== null) {
+    const total = number(rawTotal);
+    const expected = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
+    if (total !== expected) throw new Error("商汤小浣熊总量与分项不一致。");
+  }
+
+  return {
+    ...Object.fromEntries(FIELDS.map((f, i) => [f, counts[i]])),
+    ...(unavailable.length ? { unavailable } : {}),
+  };
+}
 async function exists(p) {
   try {
     return (await stat(p)).isFile();
@@ -202,6 +323,20 @@ export async function localSourcePaths(home, env = {}, selected = null) {
     },
     penguin: {
       db: [join(env.PENGUIN_HOME || join(home, ".penguin/data"), "web.db")],
+      logs: [],
+    },
+    stepcode: {
+      db: [],
+      logs: [join(env.STEPCODE_HOME || join(home, ".stepcode"), "agent/sessions")],
+    },
+    minimax: {
+      db: [join(env.MINIMAX_HOME || join(home, ".minimax"), "sqlite.db")],
+      logs: [join(env.MINIMAX_HOME || join(home, ".minimax"), "v2/sessions")],
+    },
+    raccoon: {
+      db: env.RACCOON_HOME
+        ? [join(env.RACCOON_HOME, "local-chat.sqlite3")]
+        : support.map((p) => join(p, "office-raccoon/local-chat.sqlite3")),
       logs: [],
     },
   };
@@ -387,6 +522,144 @@ export async function collectLocalSources(
               epoch(r.ts) || 0,
             );
           }
+        } else if (client === "raccoon") {
+          const sessionCols = new Set(
+            db.prepare("PRAGMA table_info(sessions)").all().map((c) => c.name),
+          );
+          const msgCols = new Set(
+            db.prepare("PRAGMA table_info(messages)").all().map((c) => c.name),
+          );
+          for (const key of ["id", "payload_json"])
+            if (!sessionCols.has(key)) throw new Error("商汤小浣熊会话表结构不兼容。");
+          for (const key of ["id", "session_id", "role", "type", "turn_id", "active", "created_at_ms", "updated_at_ms", "payload_json"])
+            if (!msgCols.has(key)) throw new Error("商汤小浣熊消息表结构不兼容。");
+          const sessionModels = new Map();
+          for (const s of db.prepare(
+            `SELECT id, COALESCE(
+              json_extract(payload_json, '$.workspace_binding.modelBinding.model'),
+              json_extract(payload_json, '$.clientBinding.modelBinding.model'),
+              json_extract(payload_json, '$.modelBinding.model'),
+              json_extract(payload_json, '$.pendingModelBinding.model'),
+              json_extract(payload_json, '$.model')
+            ) AS model FROM sessions WHERE json_valid(payload_json)`,
+          ).iterate()) {
+            if (typeof s.model === "string" && s.model.trim()) {
+              sessionModels.set(s.id, s.model.trim());
+            }
+          }
+          const query = `SELECT
+            CAST(id AS TEXT) AS id,
+            session_id,
+            type,
+            turn_id,
+            created_at_ms,
+            updated_at_ms,
+            json_extract(payload_json, '$.usage_metadata.token_usage') AS usage_meta,
+            json_extract(payload_json, '$.usage_metadata.completed_at') AS meta_completed_at,
+            json_extract(payload_json, '$.usage_metadata.updated_at') AS meta_updated_at,
+            json_extract(payload_json, '$.usage_metadata.model') AS meta_model,
+            json_extract(payload_json, '$.model') AS msg_model,
+            json_extract(payload_json, '$.model_id') AS msg_model_id,
+            json_extract(payload_json, '$.updated_at') AS msg_updated_at,
+            json_extract(payload_json, '$.startedAt') AS started_at,
+            json_extract(payload_json, '$.durationMs') AS duration_ms,
+            CASE WHEN type = 'local_agent_progress' THEN json_extract(payload_json, '$.content') END AS progress_content,
+            CASE WHEN json_extract(payload_json, '$.stages') IS NOT NULL THEN
+              (SELECT json_group_array(json_object(
+                'usage', json_extract(value, '$.content.usage.tokenUsage'),
+                'updatedAt', json_extract(value, '$.content.updatedAt')
+              )) FROM json_each(payload_json, '$.stages')
+              WHERE json_extract(value, '$.type') = 'local_agent_progress')
+            END AS stage_progress
+          FROM messages
+          WHERE COALESCE(active, 1) = 1
+            AND role = 'assistant'
+            AND json_valid(payload_json)
+            AND (
+              json_extract(payload_json, '$.usage_metadata.token_usage') IS NOT NULL
+              OR type = 'local_agent_progress'
+              OR json_extract(payload_json, '$.stages') IS NOT NULL
+            )`;
+          for (const r of db.prepare(query).iterate()) {
+            let tu = object(r.usage_meta);
+            let stamp = r.meta_completed_at ?? r.meta_updated_at ?? r.msg_updated_at ?? r.updated_at_ms ?? r.created_at_ms;
+            if (!tu && r.stage_progress) {
+              const stages = object(r.stage_progress);
+              if (Array.isArray(stages)) {
+                for (let i = stages.length - 1; i >= 0; i--) {
+                  const u = object(stages[i]?.usage);
+                  if (u && typeof u === "object") {
+                    tu = u;
+                    const startedEnd = r.started_at != null && r.duration_ms != null ? Number(r.started_at) + Number(r.duration_ms) : r.started_at;
+                    stamp = stages[i]?.updatedAt ?? startedEnd ?? r.updated_at_ms ?? r.created_at_ms;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!tu && r.type === "local_agent_progress" && r.progress_content) {
+              const prog = object(r.progress_content);
+              const u = prog?.usage?.tokenUsage || prog?.usage?.token_usage;
+              if (u && typeof u === "object") {
+                tu = u;
+                stamp = prog.updatedAt ?? r.updated_at_ms ?? r.created_at_ms;
+              }
+            }
+            if (!tu) continue;
+            const model = r.meta_model || r.msg_model || r.msg_model_id || sessionModels.get(r.session_id);
+            const callId = (typeof r.turn_id === "string" && r.turn_id.trim()) ? r.turn_id.trim() : r.id;
+            add(
+              client,
+              namespace,
+              callId,
+              r.session_id,
+              stamp,
+              model,
+              raccoonCounters(tu),
+              epoch(stamp) || 0,
+            );
+          }
+        } else if (client === "minimax") {
+          const columns = new Set(
+            db
+              .prepare("PRAGMA table_info(token_usage)")
+              .all()
+              .map((c) => c.name),
+          );
+          for (const key of ["id", "ts", "input_tokens", "output_tokens"])
+            if (!columns.has(key)) throw new Error("MiniMax Code 用量表结构不兼容。");
+          const names = [
+            "id",
+            "session_id",
+            "turn_id",
+            "model",
+            "ts",
+            "input_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+          ];
+          const query = `SELECT ${names.map((n) => (columns.has(n) ? n : `NULL AS ${n}`)).join(",")} FROM token_usage WHERE ts>=?`;
+          for (const r of db.prepare(query).iterate(first)) {
+            const callId = (typeof r.turn_id === "string" && r.turn_id.trim()) ? r.turn_id.trim() : String(r.id);
+            add(
+              client,
+              "v1",
+              callId,
+              r.session_id || "",
+              r.ts,
+              r.model,
+              minimaxCounters({
+                input: r.input_tokens,
+                output: r.output_tokens,
+                cache_read: r.cache_read_tokens,
+                cache_write: r.cache_write_tokens,
+                reasoning: r.reasoning_tokens,
+              }),
+              epoch(r.ts) || 0,
+            );
+          }
         } else {
           const columns = new Set(
             db
@@ -478,7 +751,11 @@ export async function collectLocalSources(
       for (const entry of entries) {
         const path = join(root, entry.name);
         if (entry.isDirectory()) await walk(path);
-        else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        else if (
+          entry.isFile() &&
+          entry.name.endsWith(".jsonl") &&
+          (client !== "minimax" || entry.name === "messages.jsonl")
+        ) {
           const canonical = await realpath(path);
           if (seenFiles.has(canonical)) continue;
           seenFiles.add(canonical);
@@ -486,7 +763,7 @@ export async function collectLocalSources(
             lines = createInterface({ input, crlfDelay: Infinity });
           input.on("error", () => lines.close());
           let model,
-            session,
+            session = client === "minimax" ? basename(dirname(path)) : undefined,
             index = 0;
           try {
             for await (const line of lines) {
@@ -497,11 +774,15 @@ export async function collectLocalSources(
                 continue;
               }
               if (!r || typeof r !== "object") continue;
+              if (r.type === "model_change" && (r.modelId || r.model)) {
+                model = r.modelId || r.model;
+              }
               const message = r.message || r;
               model = message.model || r.model || model;
               session =
                 r.sessionId ||
                 r.session_id ||
+                (r.type === "session" && r.id ? r.id : session) ||
                 session ||
                 basename(path, ".jsonl");
               if (
@@ -515,23 +796,32 @@ export async function collectLocalSources(
               const callIndex = index++;
               if (r.isSidechain === true && !message.id && !r.uuid) continue;
               const usage = message.usage || r.usage || r.token_usage;
-              const tokens = counters(
-                usage,
-                client === "zcode" ? "zcode" : "qoder-cli",
-              );
+              const tokens =
+                client === "stepcode"
+                  ? stepcodeCounters(usage)
+                  : client === "minimax"
+                    ? minimaxCounters(usage)
+                    : counters(
+                        usage,
+                        client === "zcode" ? "zcode" : "qoder-cli",
+                      );
               add(
                 client,
                 path.includes(".qoder-cn")
                   ? "cn"
                   : client === "qoder"
                     ? "intl"
-                    : "zcode",
-                message.id || r.uuid || r.id || `turn:${callIndex}`,
+                    : client === "stepcode"
+                      ? "stepcode"
+                      : client === "minimax"
+                        ? "v2"
+                        : "zcode",
+                r.message_id || message.id || r.uuid || r.id || `turn:${callIndex}`,
                 session,
                 r.timestamp || message.timestamp,
                 model,
                 tokens,
-                epoch(r.timestamp) || 0,
+                epoch(r.timestamp || message.timestamp) || 0,
               );
             }
             if (input.errored) throw input.errored;

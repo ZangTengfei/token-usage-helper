@@ -132,8 +132,44 @@
     "defaultEnabled": false
   },
   {
+    "id": "stepcode",
+    "label": "StepCode",
+    "adapter": "local-v1",
+    "defaultEnabled": false
+  },
+  {
+    "id": "minimax",
+    "label": "MiniMax Code",
+    "adapter": "local-v1",
+    "defaultEnabled": false
+  },
+  {
+    "id": "raccoon",
+    "label": "商汤小浣熊",
+    "adapter": "local-v1",
+    "defaultEnabled": false
+  },
+  {
     "id": "antigravity",
     "label": "Antigravity",
+    "adapter": "tokscale",
+    "defaultEnabled": false
+  },
+  {
+    "id": "muse",
+    "label": "Muse Code",
+    "adapter": "tokscale",
+    "defaultEnabled": false
+  },
+  {
+    "id": "commandcode",
+    "label": "Command Code",
+    "adapter": "tokscale",
+    "defaultEnabled": false
+  },
+  {
+    "id": "mimocode",
+    "label": "MiMo Code",
     "adapter": "tokscale",
     "defaultEnabled": false
   },

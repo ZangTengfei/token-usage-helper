@@ -44,14 +44,29 @@ const configDir =
 const configFile = join(configDir, "config.json");
 // BEGIN GENERATED USAGE SOURCES
 // prettier-ignore
-export const SUPPORTED_CLIENTS = ["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","penguin","antigravity"];
+export const SUPPORTED_CLIENTS = ["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","penguin","stepcode","minimax","raccoon","antigravity","muse","commandcode","mimocode"];
 // prettier-ignore
 export const DEFAULT_CLIENTS = ["codex","claude","opencode"];
 // prettier-ignore
-const LOCAL_CLIENTS = ["zcode","teleagent","qoder","kiro","penguin"];
+const LOCAL_CLIENTS = ["zcode","teleagent","qoder","kiro","penguin","stepcode","minimax","raccoon"];
 // END GENERATED USAGE SOURCES
 const allowedClients = new Set(SUPPORTED_CLIENTS);
 const antigravityClients = ["antigravity", "antigravity-cli", "antigravity-extension"];
+const mimocodeClients = ["micode", "micode-desktop", "mcode"];
+function expandTokscaleClients(clients) {
+  return clients.flatMap((client) =>
+    client === "antigravity"
+      ? antigravityClients
+      : client === "mimocode"
+        ? mimocodeClients
+        : [client],
+  );
+}
+function normalizeTokscaleClient(client) {
+  if (antigravityClients.includes(client)) return "antigravity";
+  if (mimocodeClients.includes(client)) return "mimocode";
+  return client;
+}
 function tokscaleConfigDir(home = homedir(), env = process.env) {
   return (
     env.TOKSCALE_CONFIG_DIR ||
@@ -115,6 +130,9 @@ export async function detectSources(home = homedir(), env = process.env) {
       join(home, p, "projects"),
     ),
     dsh: [env.DSH_HOME || join(home, ".dsh")],
+    muse: [join(home, ".local/share/muse/sessions")],
+    commandcode: [join(home, ".commandcode/projects")],
+    mimocode: [join(env.XDG_DATA_HOME || join(home, ".local/share"), "mimocode")],
     openclaw: [".openclaw", ".clawdbot", ".moltbot", ".moldbot"].map((p) =>
       join(home, p, "agents"),
     ),
@@ -179,9 +197,11 @@ export function normalizeHours(value, now = new Date()) {
     if (!days.has(hour.slice(0, 10))) continue;
     const item = merged.get(hour) || { hour, clients: [], models: [], input: 0, output: 0, cache_read: 0, cache_write: 0 };
     for (const key of ["clients", "models"]) {
-      for (const name of Array.isArray(entry[key]) ? entry[key] : []) {
-        if (typeof name === "string" && name.trim() && !item[key].includes(name.trim()))
-          item[key].push(name.trim().slice(0, 60));
+      for (const rawName of Array.isArray(entry[key]) ? entry[key] : []) {
+        const trimmed = typeof rawName === "string" ? rawName.trim() : "";
+        const name = key === "clients" ? normalizeTokscaleClient(trimmed) : trimmed;
+        if (name && !item[key].includes(name))
+          item[key].push(name.slice(0, 60));
       }
       if (item[key].length > 24) return [];
     }
@@ -242,9 +262,7 @@ async function runHourly(executable, group, directory, windowsNpx) {
     ...(executable ? [] : ["--yes", COLLECTOR]),
     "hourly",
     "--client",
-    group.clients
-      .flatMap((client) => (client === "antigravity" ? antigravityClients : [client]))
-      .join(","),
+    expandTokscaleClients(group.clients).join(","),
     "--since",
     since,
     "--until",
@@ -308,9 +326,7 @@ export function normalizeGraph(graph, now = new Date()) {
     )
       throw new Error("采集日期或数据格式不正确。");
     for (const source of day.clients) {
-      const client = antigravityClients.includes(source.client)
-        ? "antigravity"
-        : source.client;
+      const client = normalizeTokscaleClient(source.client);
       if (
         !allowedClients.has(client) ||
         typeof source.modelId !== "string" ||
@@ -1389,11 +1405,7 @@ export async function collect(
         ...(executable ? [] : ["--yes", COLLECTOR]),
         "graph",
         "--client",
-        batch.clients
-          .flatMap((client) =>
-            client === "antigravity" ? antigravityClients : [client],
-          )
-          .join(","),
+        expandTokscaleClients(batch.clients).join(","),
         "--since",
         batchSince,
         "--until",

@@ -61,6 +61,13 @@ pub async fn download(
         .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(|_| NET)?;
+    // A stale proxy in the launch environment must not block updates either.
+    let direct = Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .no_proxy()
+        .build()
+        .map_err(|_| NET)?;
     let mut offset = match fs::metadata(&path) {
         Ok(m) => m.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -79,11 +86,19 @@ pub async fn download(
         offset = 0;
     }
     progress(offset, None);
-    let mut request = client.get(url).header(header::ACCEPT_ENCODING, "identity");
-    if offset > 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
-    }
-    let mut response = request.send().await.map_err(|_| NET)?;
+    let attempt = |client: &Client| {
+        let mut request = client.get(url).header(header::ACCEPT_ENCODING, "identity");
+        if offset > 0 {
+            request = request.header(header::RANGE, format!("bytes={offset}-"));
+        }
+        request.send()
+    };
+    let mut response = match attempt(&client).await {
+        Ok(response) => response,
+        // Retry without the configured proxy so a stopped proxy app cannot block
+        // a resume after the client restarts without user action.
+        Err(_) => attempt(&direct).await.map_err(|_| NET)?,
+    };
     if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
         return verified();
     }

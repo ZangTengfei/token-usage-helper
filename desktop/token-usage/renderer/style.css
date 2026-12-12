@@ -630,7 +630,7 @@ select {
 }
 .heat-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 180px;
+  grid-template-columns: minmax(0, 1fr) 210px;
   gap: 22px;
 }
 .calendar-section {
@@ -747,13 +747,22 @@ select {
 .day-line {
   display: flex;
   justify-content: space-between;
-  gap: 8px;
+  align-items: baseline;
+  gap: 10px;
   padding: 10px 0;
   border-bottom: 1px solid var(--line);
   font-size: 12px;
 }
 .day-line span {
-  overflow-wrap: anywhere;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.day-line b {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 .day-model {
   font-size: 12px;
@@ -1341,7 +1350,7 @@ footer {
     padding: 20px;
   }
   .heat-layout {
-    grid-template-columns: minmax(0, 1fr) 165px;
+    grid-template-columns: minmax(0, 1fr) 200px;
     gap: 18px;
   }
   .day-total {

@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   ipcMain,
+  net,
   safeStorage,
   shell,
   Tray,
@@ -14,7 +15,7 @@ import { readFile, writeFile, mkdir, rename } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostname } from "node:os";
-import { UsageController, siteOrigin } from "./core.mjs";
+import { UsageController, siteOrigin, request } from "./core.mjs";
 import { collect, detectSources } from "./vendor/collector.mjs";
 import { APP_NAME, LEGACY_STORAGE_NAME } from "./branding.mjs";
 const root = dirname(fileURLToPath(import.meta.url));
@@ -114,6 +115,8 @@ else {
         settings,
         detectedSources: await detectSources(),
         save,
+        api: (site, path, body, token, method) =>
+          request(site, path, body, token, method, net.fetch.bind(net)),
         collect: async (clients) => {
           controller.detectedSources = await detectSources();
           return collect(

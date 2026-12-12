@@ -115,6 +115,12 @@ pub fn detect(home: &Path) -> Value {
             ],
         ),
         ("dsh", vec![custom("DSH_HOME", home.join(".dsh"))]),
+        ("muse", vec![home.join(".local/share/muse/sessions")]),
+        ("commandcode", vec![home.join(".commandcode/projects")]),
+        (
+            "mimocode",
+            vec![custom("XDG_DATA_HOME", home.join(".local/share")).join("mimocode")],
+        ),
         (
             "openclaw",
             [".openclaw", ".clawdbot", ".moltbot", ".moldbot"]
@@ -214,6 +220,7 @@ async fn run_tokscale_batch(
         .iter()
         .map(|client| match client.as_str() {
             "antigravity" => "antigravity,antigravity-cli,antigravity-extension",
+            "mimocode" => "micode,micode-desktop,mcode",
             id => id,
         })
         .collect::<Vec<_>>()
@@ -555,6 +562,7 @@ async fn run_hourly(
         .iter()
         .map(|client| match client.as_str() {
             "antigravity" => "antigravity,antigravity-cli,antigravity-extension",
+            "mimocode" => "micode,micode-desktop,mcode",
             id => id,
         })
         .collect::<Vec<_>>()
@@ -1145,6 +1153,38 @@ mod native_tests {
         );
         assert_eq!(detect(home.path())["antigravity"], "found");
         assert!(!model::defaults()["antigravity"]);
+        write(
+            home.path(),
+            ".local/share/muse/sessions/2026/08/06/00000000-0000-4000-8000-000000000099/session.jsonl",
+            &[json!({
+                "recorded_at": epoch * 1000,
+                "payload_type": "runtime.session",
+                "payload": {
+                    "kind": "run",
+                    "event": {
+                        "kind": "model_completed",
+                        "usage": {
+                            "input_tokens": 100,
+                            "output_tokens": 35,
+                            "cached_tokens": 20,
+                            "cache_write_tokens": 5,
+                            "cache_read_tokens": 20,
+                            "reasoning_tokens": 5
+                        },
+                        "duration_ms": 1200,
+                        "model": "muse-spark-1.2"
+                    }
+                }
+            })],
+        );
+        assert_eq!(detect(home.path())["muse"], "found");
+        assert!(!model::defaults()["muse"]);
+        std::fs::create_dir_all(home.path().join(".commandcode/projects")).unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/mimocode")).unwrap();
+        assert_eq!(detect(home.path())["commandcode"], "found");
+        assert_eq!(detect(home.path())["mimocode"], "found");
+        assert!(!model::defaults()["commandcode"]);
+        assert!(!model::defaults()["mimocode"]);
         let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources/collector")
             .join(EXECUTABLE);
@@ -1157,6 +1197,7 @@ mod native_tests {
                 "openclaw",
                 "dsh",
                 "antigravity",
+                "muse",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -1164,12 +1205,14 @@ mod native_tests {
             let snapshot = collect(&executable, &clients, Some(home.path()))
                 .await
                 .unwrap();
-            assert_eq!(snapshot.rows.len(), 7);
+            assert_eq!(snapshot.rows.len(), 8);
             for row in &snapshot.rows {
                 assert_eq!(
                     row.total(),
                     if ["codex", "qwen", "antigravity"].contains(&row.client.as_str()) {
                         130
+                    } else if row.client == "muse" {
+                        140
                     } else {
                         135
                     },

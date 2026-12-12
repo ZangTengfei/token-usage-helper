@@ -378,8 +378,30 @@ try {
       input: 80, output: 30, cacheRead: 20, cacheWrite: 7, reasoning: 5,
     },
   ]);
+  await fixture(".local/share/muse/sessions/2026/08/06/00000000-0000-4000-8000-000000000099/session.jsonl", [
+    {
+      recorded_at: Date.parse(timestamp) * 1000,
+      payload_type: "runtime.session",
+      payload: {
+        kind: "run",
+        event: {
+          kind: "model_completed",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 35,
+            cached_tokens: 20,
+            cache_write_tokens: 5,
+            cache_read_tokens: 20,
+            reasoning_tokens: 5,
+          },
+          duration_ms: 1200,
+          model: "muse-spark-1.2",
+        },
+      },
+    },
+  ]);
   const detection = await detectSources(home, {});
-  for (const client of ["codex", "gemini", "kimi", "qwen", "openclaw", "dsh", "antigravity"])
+  for (const client of ["codex", "gemini", "kimi", "qwen", "openclaw", "dsh", "antigravity", "muse"])
     assert.equal(detection[client], "found");
   assert.equal(detection.claude, "absent");
   const native = process.platform === "win32"
@@ -391,12 +413,12 @@ try {
   const executable = existsSync(native) ? native : undefined;
   const data = await collect(executable, [
     "codex", "gemini", "kimi", "qwen", "openclaw", "dsh", "cline", "roocode",
-    "kilocode", "copilot", "hermes", "pi", "goose", "droid", "antigravity",
+    "kilocode", "copilot", "hermes", "pi", "goose", "droid", "antigravity", "muse",
   ], home);
   console.log(
     `Isolated native fixture scan: ${Math.round(performance.now() - started)} ms`,
   );
-  assert.equal(data.rows.length, 15);
+  assert.equal(data.rows.length, 16);
   const withoutAntigravity = await collect(executable, ["codex"], home);
   assert.deepEqual(withoutAntigravity.rows.map((row) => row.client), ["codex"]);
   assert.deepEqual(
@@ -427,6 +449,7 @@ try {
     openclaw: [80, 30, 20, 5, 0],
     dsh: [160, 50, 40, 10, 10],
     antigravity: [240, 75, 60, 21, 15],
+    muse: [80, 30, 20, 5, 5],
   })) {
     const row = data.rows.find((x) => x.client === client);
     assert.deepEqual(

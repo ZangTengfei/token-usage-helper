@@ -369,6 +369,75 @@
           }
         }
       ]
+    },
+    {
+      "path": ".stepcode/agent/sessions/--fixture-workspace--/session.jsonl",
+      "rows": [
+        {
+          "type": "session",
+          "id": "stepcode-session",
+          "timestamp": "$ISO",
+          "cwd": "/fixture/project"
+        },
+        {
+          "type": "model_change",
+          "id": "mc1",
+          "timestamp": "$ISO",
+          "provider": "step",
+          "modelId": "step-5"
+        },
+        {
+          "type": "message",
+          "id": "sc1",
+          "timestamp": "$ISO",
+          "message": {
+            "role": "assistant",
+            "model": "step-5",
+            "usage": {
+              "input": 120,
+              "output": 45,
+              "cacheRead": 60,
+              "cacheWrite": 10,
+              "reasoning": 15,
+              "totalTokens": 235
+            }
+          }
+        },
+        {
+          "type": "message",
+          "id": "sc1",
+          "timestamp": "$ISO",
+          "message": {
+            "role": "assistant",
+            "model": "step-5",
+            "usage": {
+              "input": 120,
+              "output": 45,
+              "cacheRead": 60,
+              "cacheWrite": 10,
+              "reasoning": 15,
+              "totalTokens": 235
+            }
+          }
+        },
+        {
+          "type": "message",
+          "id": "zero-tokens",
+          "timestamp": "$ISO",
+          "message": {
+            "role": "assistant",
+            "model": "step-5",
+            "usage": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "reasoning": 0,
+              "totalTokens": 0
+            }
+          }
+        }
+      ]
     }
   ],
   "expected": [
@@ -475,6 +544,16 @@
         "input",
         "reasoning"
       ]
+    },
+    {
+      "date": "$DAY",
+      "client": "stepcode",
+      "model": "step-5",
+      "input": 120,
+      "output": 30,
+      "cache_read": 60,
+      "cache_write": 10,
+      "reasoning": 15
     }
   ]
 }

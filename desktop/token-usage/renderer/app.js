@@ -83,6 +83,12 @@ const toolTones = {
   qoder: "green",
   kiro: "purple",
   penguin: "blue",
+  stepcode: "blue",
+  minimax: "blue",
+  raccoon: "purple",
+  muse: "blue",
+  commandcode: "neutral",
+  mimocode: "orange",
 };
 function toolMark(client) {
   const mark = element(
@@ -228,15 +234,17 @@ function renderDay() {
   );
   for (const r of d.tools) {
     const line = element("div", undefined, "day-line");
-    line.append(
-      element("span", CLIENTS[r.name]),
-      element("b", format(r.tokens)),
-    );
+    const label = element("span", CLIENTS[r.name]);
+    label.title = CLIENTS[r.name];
+    line.append(label, element("b", format(r.tokens)));
     panel.append(line);
   }
   const model = d.models[0];
-  if (model)
-    panel.append(element("p", `最常用模型：${model.name}`, "day-model"));
+  if (model) {
+    const modelEl = element("p", `最常用模型：${model.name}`, "day-model");
+    modelEl.title = `最常用模型：${model.name}`;
+    panel.append(modelEl);
+  }
 }
 function renderCharts(force = false) {
   if (!current) return;

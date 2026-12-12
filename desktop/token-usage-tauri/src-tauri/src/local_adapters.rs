@@ -91,6 +91,167 @@ fn penguin_tokens(r: &Value) -> Result<Option<(Vec<u64>, Vec<String>)>, String> 
     unavailable.sort();
     Ok(Some((values, unavailable)))
 }
+// StepCode records input, output, cacheRead, cacheWrite, and reasoning in session JSONL.
+// Output includes reasoning tokens; reasoning is deducted from output to prevent double counting.
+fn stepcode_tokens(u: &Value) -> Result<Option<(Vec<u64>, Vec<String>)>, String> {
+    if !u.is_object() {
+        return Ok(None);
+    }
+    let raw_input = u.get("input").or_else(|| u.get("input_tokens")).or_else(|| u.get("prompt_tokens"));
+    let raw_output = u.get("output").or_else(|| u.get("output_tokens")).or_else(|| u.get("completion_tokens"));
+    let raw_cache_read = u.get("cacheRead").or_else(|| u.get("cache_read")).or_else(|| u.get("cache_read_input_tokens"));
+    let raw_cache_write = u.get("cacheWrite").or_else(|| u.get("cache_write")).or_else(|| u.get("cache_creation_input_tokens"));
+    let raw_reasoning = u.get("reasoning").or_else(|| u.get("reasoning_tokens")).or_else(|| u.get("thinking"));
+    let raw_total = u.get("totalTokens").or_else(|| u.get("total")).or_else(|| u.get("total_tokens"));
+
+    let mut unavailable = Vec::new();
+    if raw_input.is_none_or(Value::is_null) { unavailable.push("input".to_string()); }
+    if raw_output.is_none_or(Value::is_null) { unavailable.push("output".to_string()); }
+    if raw_cache_read.is_none_or(Value::is_null) { unavailable.push("cache_read".to_string()); }
+    if raw_cache_write.is_none_or(Value::is_null) { unavailable.push("cache_write".to_string()); }
+    if raw_reasoning.is_none_or(Value::is_null) { unavailable.push("reasoning".to_string()); }
+
+    let input = match raw_input { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let mut output = match raw_output { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let cache_read = match raw_cache_read { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let cache_write = match raw_cache_write { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let reasoning = match raw_reasoning { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reasoning == 0 {
+        return Ok(None);
+    }
+
+    if raw_reasoning.is_some_and(|v| !v.is_null()) && raw_output.is_some_and(|v| !v.is_null()) {
+        if reasoning > output {
+            return Err("StepCode 推理分项超过输出总量。".into());
+        }
+        output -= reasoning;
+    }
+
+    if let Some(t) = raw_total.filter(|v| !v.is_null()) {
+        let total = count(t)?;
+        let expected = input + output + cache_read + cache_write + reasoning;
+        if total != expected {
+            return Err("StepCode 总量与分项不一致。".into());
+        }
+    }
+
+    unavailable.sort();
+    let values = vec![input, output, cache_read, cache_write, reasoning];
+    Ok(Some((values, unavailable)))
+}
+// MiniMax Code records separate input, output, cacheRead/cache_read, cacheWrite/cache_write, and optional reasoning.
+fn minimax_tokens(u: &Value) -> Result<Option<(Vec<u64>, Vec<String>)>, String> {
+    if !u.is_object() {
+        return Ok(None);
+    }
+    let raw_input = u.get("input").or_else(|| u.get("input_tokens")).or_else(|| u.get("prompt_tokens"));
+    let raw_output = u.get("output").or_else(|| u.get("output_tokens")).or_else(|| u.get("completion_tokens"));
+    let raw_cache_read = u.get("cacheRead").or_else(|| u.get("cache_read")).or_else(|| u.get("cache_read_tokens")).or_else(|| u.get("cache_read_input_tokens"));
+    let raw_cache_write = u.get("cacheWrite").or_else(|| u.get("cache_write")).or_else(|| u.get("cache_write_tokens")).or_else(|| u.get("cache_creation_input_tokens"));
+    let raw_reasoning = u.get("reasoning").or_else(|| u.get("reasoning_tokens")).or_else(|| u.get("thinking"));
+    let raw_total = u.get("totalTokens").or_else(|| u.get("total")).or_else(|| u.get("total_tokens"));
+
+    let mut unavailable = Vec::new();
+    if raw_input.is_none_or(Value::is_null) { unavailable.push("input".to_string()); }
+    if raw_output.is_none_or(Value::is_null) { unavailable.push("output".to_string()); }
+    if raw_cache_read.is_none_or(Value::is_null) { unavailable.push("cache_read".to_string()); }
+    if raw_cache_write.is_none_or(Value::is_null) { unavailable.push("cache_write".to_string()); }
+    if raw_reasoning.is_none_or(Value::is_null) { unavailable.push("reasoning".to_string()); }
+
+    let input = match raw_input { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let output = match raw_output { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let cache_read = match raw_cache_read { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let cache_write = match raw_cache_write { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+    let reasoning = match raw_reasoning { Some(v) if !v.is_null() => count(v)?, _ => 0 };
+
+    if input == 0 && output == 0 && cache_read == 0 && cache_write == 0 && reasoning == 0 {
+        return Ok(None);
+    }
+
+    if let Some(t) = raw_total.filter(|v| !v.is_null()) {
+        let total = count(t)?;
+        let expected = input + output + cache_read + cache_write + reasoning;
+        if total != expected {
+            return Err("MiniMax Code 总量与分项不一致。".into());
+        }
+    }
+
+    unavailable.sort();
+    let values = vec![input, output, cache_read, cache_write, reasoning];
+    Ok(Some((values, unavailable)))
+}
+fn raccoon_tokens(u: &Value) -> Result<Option<(Vec<u64>, Vec<String>)>, String> {
+    if !u.is_object() {
+        return Ok(None);
+    }
+    let raw_input = get(
+        u,
+        &["promptTokens", "prompt_tokens", "inputTokens", "input_tokens"],
+    );
+    let raw_output = get(
+        u,
+        &[
+            "completionTokens",
+            "completion_tokens",
+            "outputTokens",
+            "output_tokens",
+        ],
+    );
+    if raw_input.is_null() || raw_output.is_null() {
+        return Ok(None);
+    }
+    let raw_cache_read = get(
+        u,
+        &[
+            "cacheReadTokens",
+            "cache_read_tokens",
+            "cache_read_input_tokens",
+            "cachedTokens",
+            "cached_tokens",
+        ],
+    );
+    let raw_cache_write = get(
+        u,
+        &[
+            "cacheCreationTokens",
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+        ],
+    );
+    let raw_reasoning = get(u, &["reasoningTokens", "reasoning_tokens"]);
+    let raw_total = get(u, &["totalTokens", "total_tokens", "total"]);
+
+    let raw = [
+        raw_input,
+        raw_output,
+        raw_cache_read,
+        raw_cache_write,
+        raw_reasoning,
+    ];
+    let mut unavailable = Vec::new();
+    let mut values = Vec::with_capacity(5);
+    for (i, &val) in raw.iter().enumerate() {
+        if val.is_null() {
+            unavailable.push(FIELDS[i].to_string());
+            values.push(0);
+        } else {
+            values.push(count(val)?);
+        }
+    }
+    if values.iter().all(|&v| v == 0) {
+        return Ok(None);
+    }
+    if !raw_total.is_null() {
+        let total = count(raw_total)?;
+        let expected: u64 = values.iter().sum();
+        if total != expected {
+            return Err("商汤小浣熊总量与分项不一致。".into());
+        }
+    }
+    unavailable.sort();
+    Ok(Some((values, unavailable)))
+}
 fn tokens(u: &Value, kind: &str, legacy: bool) -> Result<Option<(Vec<u64>, Vec<String>)>, String> {
     if !u.is_object() {
         return Ok(None);
@@ -302,11 +463,33 @@ pub fn paths(
     } else {
         None
     };
+    let stepcode_home = if use_env {
+        std::env::var_os("STEPCODE_HOME").map(PathBuf::from)
+    } else {
+        None
+    };
+    let minimax_home = if use_env {
+        std::env::var_os("MINIMAX_HOME").map(PathBuf::from)
+    } else {
+        None
+    };
+    let raccoon_home = if use_env {
+        std::env::var_os("RACCOON_HOME").map(PathBuf::from)
+    } else {
+        None
+    };
     let support = [
         home.join("Library/Application Support"),
         appdata.unwrap_or_else(|| home.join("AppData/Roaming")),
         home.join(".config"),
     ];
+    let raccoon_db = match raccoon_home {
+        Some(dir) => vec![dir.join("local-chat.sqlite3")],
+        None => support
+            .iter()
+            .map(|p| p.join("office-raccoon/local-chat.sqlite3"))
+            .collect(),
+    };
     let qoder_db = ["Qoder", "QoderCN"]
         .iter()
         .flat_map(|app| {
@@ -355,6 +538,28 @@ pub fn paths(
                 vec![],
             ),
         ),
+        (
+            "stepcode".into(),
+            (
+                vec![],
+                vec![stepcode_home
+                    .unwrap_or_else(|| home.join(".stepcode"))
+                    .join("agent/sessions")],
+            ),
+        ),
+        (
+            "minimax".into(),
+            (
+                vec![minimax_home
+                    .clone()
+                    .unwrap_or_else(|| home.join(".minimax"))
+                    .join("sqlite.db")],
+                vec![minimax_home
+                    .unwrap_or_else(|| home.join(".minimax"))
+                    .join("v2/sessions")],
+            ),
+        ),
+        ("raccoon".into(), (raccoon_db, vec![])),
     ]))
 }
 pub fn detect(home: &Path) -> Value {
@@ -377,7 +582,7 @@ pub fn detect(home: &Path) -> Value {
             }
         }
         Err(_) => {
-            for id in ["zcode", "teleagent", "qoder", "kiro", "penguin"] {
+            for id in ["zcode", "teleagent", "qoder", "kiro", "penguin", "stepcode", "minimax", "raccoon"] {
                 result[id] = json!("unavailable");
             }
         }
@@ -478,20 +683,36 @@ fn walk(
         let kind = entry.file_type().map_err(|_| "无法读取调用日志目录。")?;
         if kind.is_dir() {
             walk(&entry.path(), client, calls, seen)?;
-        } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == "jsonl") {
+        } else if kind.is_file()
+            && entry.path().extension().is_some_and(|e| e == "jsonl")
+            && (client != "minimax"
+                || entry.file_name().to_str() == Some("messages.jsonl"))
+        {
             let path = fs::canonicalize(entry.path()).map_err(|_| "无法定位调用日志。")?;
             if !seen.insert(path.clone()) {
                 continue;
             }
             let file = fs::File::open(&path).map_err(|_| "无法读取调用日志。")?;
             let mut model = Value::Null;
-            let mut session = path.file_stem().unwrap().to_string_lossy().to_string();
+            let mut session = if client == "minimax" {
+                path.parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "messages".into())
+            } else {
+                path.file_stem().unwrap().to_string_lossy().to_string()
+            };
             let mut index = 0;
             for line in BufReader::new(file).lines() {
                 let line = line.map_err(|_| "无法读取调用日志。")?;
                 let Ok(r) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                if r["type"] == "model_change" {
+                    if let Some(m) = r.get("modelId").or(r.get("model")) {
+                        model = m.clone();
+                    }
+                }
                 let message = r.get("message").filter(|m| m.is_object()).unwrap_or(&r);
                 if let Some(m) = message.get("model").or(r.get("model")) {
                     model = m.clone();
@@ -499,6 +720,7 @@ fn walk(
                 if let Some(s) = r
                     .get("sessionId")
                     .or(r.get("session_id"))
+                    .or_else(|| if r["type"] == "session" { r.get("id") } else { None })
                     .and_then(Value::as_str)
                 {
                     session = s.into();
@@ -514,10 +736,11 @@ fn walk(
                 if r["isSidechain"] == true && message["id"].is_null() && r["uuid"].is_null() {
                     continue;
                 }
-                let id = message
-                    .get("id")
-                    .or(r.get("uuid"))
-                    .or(r.get("id"))
+                let id = r
+                    .get("message_id")
+                    .or_else(|| message.get("id"))
+                    .or_else(|| r.get("uuid"))
+                    .or_else(|| r.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or(&fallback);
                 let usage = message
@@ -533,16 +756,18 @@ fn walk(
                     "cn"
                 } else if client == "qoder" {
                     "intl"
+                } else if client == "stepcode" {
+                    "stepcode"
+                } else if client == "minimax" {
+                    "v2"
                 } else {
                     "zcode"
                 };
-                calls.add(
-                    client,
-                    namespace,
-                    id,
-                    &session,
-                    stamp,
-                    &model,
+                let call_tokens = if client == "stepcode" {
+                    stepcode_tokens(usage)?
+                } else if client == "minimax" {
+                    minimax_tokens(usage)?
+                } else {
                     tokens(
                         usage,
                         if client == "zcode" {
@@ -551,7 +776,16 @@ fn walk(
                             "qoder-cli"
                         },
                         false,
-                    )?,
+                    )?
+                };
+                calls.add(
+                    client,
+                    namespace,
+                    id,
+                    &session,
+                    stamp,
+                    &model,
+                    call_tokens,
                     epoch(stamp).unwrap_or(0),
                 )?;
             }
@@ -709,6 +943,257 @@ pub fn collect(home: &Path, clients: &[String]) -> Result<Vec<Row>, String> {
                         &r["ts"],
                         &r["model_id"],
                         penguin_tokens(&r)?,
+                        epoch(&r["ts"]).unwrap_or(0),
+                    )?;
+                }
+            } else if client == "raccoon" {
+                let session_cols = db
+                    .prepare("PRAGMA table_info(sessions)")
+                    .map_err(|_| "无法读取商汤小浣熊会话表结构。")?
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|_| "无法读取商汤小浣熊会话表结构。")?
+                    .collect::<Result<BTreeSet<_>, _>>()
+                    .map_err(|_| "无法读取商汤小浣熊会话表结构。")?;
+                for key in ["id", "payload_json"] {
+                    if !session_cols.contains(key) {
+                        return Err("商汤小浣熊会话表结构不兼容。".into());
+                    }
+                }
+                let msg_cols = db
+                    .prepare("PRAGMA table_info(messages)")
+                    .map_err(|_| "无法读取商汤小浣熊消息表结构。")?
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|_| "无法读取商汤小浣熊消息表结构。")?
+                    .collect::<Result<BTreeSet<_>, _>>()
+                    .map_err(|_| "无法读取商汤小浣熊消息表结构。")?;
+                for key in [
+                    "id",
+                    "session_id",
+                    "role",
+                    "type",
+                    "turn_id",
+                    "active",
+                    "created_at_ms",
+                    "updated_at_ms",
+                    "payload_json",
+                ] {
+                    if !msg_cols.contains(key) {
+                        return Err("商汤小浣熊消息表结构不兼容。".into());
+                    }
+                }
+                let mut session_models: BTreeMap<String, String> = BTreeMap::new();
+                let session_query = "SELECT id, COALESCE(
+                    json_extract(payload_json, '$.workspace_binding.modelBinding.model'),
+                    json_extract(payload_json, '$.clientBinding.modelBinding.model'),
+                    json_extract(payload_json, '$.modelBinding.model'),
+                    json_extract(payload_json, '$.pendingModelBinding.model'),
+                    json_extract(payload_json, '$.model')
+                ) AS model FROM sessions WHERE ?1 IS NOT NULL AND json_valid(payload_json)";
+                for s in sql_rows(&db, session_query, first)? {
+                    if let (Some(id), Some(model)) = (s["id"].as_str(), s["model"].as_str()) {
+                        let trimmed = model.trim();
+                        if !trimmed.is_empty() {
+                            session_models.insert(id.to_string(), trimmed.to_string());
+                        }
+                    }
+                }
+                let msg_query = "SELECT
+                    CAST(id AS TEXT) AS id,
+                    session_id,
+                    type,
+                    turn_id,
+                    created_at_ms,
+                    updated_at_ms,
+                    json_extract(payload_json, '$.usage_metadata.token_usage') AS usage_meta,
+                    json_extract(payload_json, '$.usage_metadata.completed_at') AS meta_completed_at,
+                    json_extract(payload_json, '$.usage_metadata.updated_at') AS meta_updated_at,
+                    json_extract(payload_json, '$.usage_metadata.model') AS meta_model,
+                    json_extract(payload_json, '$.model') AS msg_model,
+                    json_extract(payload_json, '$.model_id') AS msg_model_id,
+                    json_extract(payload_json, '$.updated_at') AS msg_updated_at,
+                    json_extract(payload_json, '$.startedAt') AS started_at,
+                    json_extract(payload_json, '$.durationMs') AS duration_ms,
+                    CASE WHEN type = 'local_agent_progress' THEN json_extract(payload_json, '$.content') END AS progress_content,
+                    CASE WHEN json_extract(payload_json, '$.stages') IS NOT NULL THEN
+                        (SELECT json_group_array(json_object(
+                            'usage', json_extract(value, '$.content.usage.tokenUsage'),
+                            'updatedAt', json_extract(value, '$.content.updatedAt')
+                        )) FROM json_each(payload_json, '$.stages')
+                        WHERE json_extract(value, '$.type') = 'local_agent_progress')
+                    END AS stage_progress
+                FROM messages
+                WHERE ?1 IS NOT NULL
+                    AND COALESCE(active, 1) = 1
+                    AND role = 'assistant'
+                    AND json_valid(payload_json)
+                    AND (
+                        json_extract(payload_json, '$.usage_metadata.token_usage') IS NOT NULL
+                        OR type = 'local_agent_progress'
+                        OR json_extract(payload_json, '$.stages') IS NOT NULL
+                    )";
+                for r in sql_rows(&db, msg_query, first)? {
+                    let mut tu: Option<Value> = r["usage_meta"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .filter(|v| v.is_object());
+                    let mut stamp = if !r["meta_completed_at"].is_null() {
+                        r["meta_completed_at"].clone()
+                    } else if !r["meta_updated_at"].is_null() {
+                        r["meta_updated_at"].clone()
+                    } else if !r["msg_updated_at"].is_null() {
+                        r["msg_updated_at"].clone()
+                    } else if !r["updated_at_ms"].is_null() {
+                        r["updated_at_ms"].clone()
+                    } else {
+                        r["created_at_ms"].clone()
+                    };
+                    if tu.is_none() {
+                        if let Some(sp_str) = r["stage_progress"].as_str() {
+                            if let Ok(Value::Array(stages)) = serde_json::from_str::<Value>(sp_str) {
+                                for stage in stages.iter().rev() {
+                                    let u = match &stage["usage"] {
+                                        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                                        v if v.is_object() => Some(v.clone()),
+                                        _ => None,
+                                    };
+                                    if let Some(u) = u.filter(|v| v.is_object()) {
+                                        tu = Some(u);
+                                        if !stage["updatedAt"].is_null() {
+                                            stamp = stage["updatedAt"].clone();
+                                        } else if let (Some(sa), Some(dm)) =
+                                            (r["started_at"].as_i64(), r["duration_ms"].as_i64())
+                                        {
+                                            stamp = json!(sa + dm);
+                                        } else if !r["started_at"].is_null() {
+                                            stamp = r["started_at"].clone();
+                                        } else if !r["updated_at_ms"].is_null() {
+                                            stamp = r["updated_at_ms"].clone();
+                                        } else {
+                                            stamp = r["created_at_ms"].clone();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if tu.is_none() && r["type"].as_str() == Some("local_agent_progress") {
+                        if let Some(pc_str) = r["progress_content"].as_str() {
+                            if let Ok(prog) = serde_json::from_str::<Value>(pc_str) {
+                                let u = if prog["usage"]["tokenUsage"].is_object() {
+                                    Some(prog["usage"]["tokenUsage"].clone())
+                                } else if prog["usage"]["token_usage"].is_object() {
+                                    Some(prog["usage"]["token_usage"].clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(u) = u {
+                                    tu = Some(u);
+                                    if !prog["updatedAt"].is_null() {
+                                        stamp = prog["updatedAt"].clone();
+                                    } else if !r["updated_at_ms"].is_null() {
+                                        stamp = r["updated_at_ms"].clone();
+                                    } else {
+                                        stamp = r["created_at_ms"].clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let Some(tu_val) = tu else {
+                        continue;
+                    };
+                    let session_id = r["session_id"].as_str().unwrap_or("");
+                    let model_val = if let Some(m) = r["meta_model"].as_str().filter(|s| !s.trim().is_empty()) {
+                        json!(m)
+                    } else if let Some(m) = r["msg_model"].as_str().filter(|s| !s.trim().is_empty()) {
+                        json!(m)
+                    } else if let Some(m) = r["msg_model_id"].as_str().filter(|s| !s.trim().is_empty()) {
+                        json!(m)
+                    } else if let Some(m) = session_models.get(session_id) {
+                        json!(m)
+                    } else {
+                        Value::Null
+                    };
+                    let call_id = r["turn_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| r["id"].as_str())
+                        .ok_or("调用缺少标识。")?;
+                    let updated = epoch(&stamp).unwrap_or(0);
+                    calls.add(
+                        client,
+                        namespace,
+                        call_id,
+                        session_id,
+                        &stamp,
+                        &model_val,
+                        raccoon_tokens(&tu_val)?,
+                        updated,
+                    )?;
+                }
+            } else if client == "minimax" {
+                let columns = db
+                    .prepare("PRAGMA table_info(token_usage)")
+                    .map_err(|_| "无法读取MiniMax Code表结构。")?
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|_| "无法读取MiniMax Code表结构。")?
+                    .collect::<Result<BTreeSet<_>, _>>()
+                    .map_err(|_| "无法读取MiniMax Code表结构。")?;
+                for key in ["id", "ts", "input_tokens", "output_tokens"] {
+                    if !columns.contains(key) {
+                        return Err("MiniMax Code 用量表结构不兼容。".into());
+                    }
+                }
+                let names = [
+                    "id",
+                    "session_id",
+                    "turn_id",
+                    "model",
+                    "ts",
+                    "input_tokens",
+                    "output_tokens",
+                    "reasoning_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                ];
+                let select_list = names
+                    .iter()
+                    .map(|n| {
+                        if *n == "id" {
+                            "CAST(id AS TEXT) AS id".to_string()
+                        } else if columns.contains(*n) {
+                            (*n).to_string()
+                        } else {
+                            format!("NULL AS {n}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let query = format!("SELECT {select_list} FROM token_usage WHERE ts>=?1");
+                for r in sql_rows(&db, &query, first)? {
+                    let call_id = r["turn_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| r["id"].as_str())
+                        .ok_or("调用缺少标识。")?;
+                    let usage = json!({
+                        "input": r["input_tokens"],
+                        "output": r["output_tokens"],
+                        "cache_read": r["cache_read_tokens"],
+                        "cache_write": r["cache_write_tokens"],
+                        "reasoning": r["reasoning_tokens"],
+                    });
+                    calls.add(
+                        client,
+                        "v1",
+                        call_id,
+                        r["session_id"].as_str().unwrap_or(""),
+                        &r["ts"],
+                        &r["model"],
+                        minimax_tokens(&usage)?,
                         epoch(&r["ts"]).unwrap_or(0),
                     )?;
                 }
@@ -893,6 +1378,8 @@ mod tests {
             "qoder".into(),
             "kiro".into(),
             "penguin".into(),
+            "stepcode".into(),
+            "raccoon".into(),
         ];
         let mirrored = home.path().join(".kiro/sessions/cli/mirror.json");
         fs::create_dir_all(mirrored.parent().unwrap()).unwrap();
@@ -918,6 +1405,7 @@ mod tests {
         snapshot.validate().unwrap();
         assert_eq!(detect(home.path())["qoder"], "found");
         assert_eq!(detect(home.path())["penguin"], "found");
+        assert_eq!(detect(home.path())["stepcode"], "found");
     }
     #[test]
     fn penguin_usage_records_filters_purpose_status_and_handles_wal() {
@@ -1001,6 +1489,65 @@ mod tests {
             .execute_batch("CREATE TABLE unrelated(id)")
             .unwrap();
         assert!(collect(bad_home.path(), &["penguin".into()]).is_err());
+    }
+    #[test]
+    fn stepcode_session_logs_dedup_deducts_reasoning_and_rejects_inconsistent_total() {
+        let home = tempfile::tempdir().unwrap();
+        let log_dir = home.path().join(".stepcode/agent/sessions/--test--");
+        fs::create_dir_all(&log_dir).unwrap();
+        let file_path = log_dir.join("test.jsonl");
+        let ts = format!("{}T02:00:01.000Z", model::today());
+        let rows = [
+            json!({"type": "session", "id": "sc-session", "timestamp": ts}),
+            json!({"type": "model_change", "id": "m1", "timestamp": ts, "provider": "step", "modelId": "step-5"}),
+            json!({"type": "message", "id": "msg1", "timestamp": ts, "message": {
+                "role": "assistant",
+                "model": "step-5",
+                "usage": {"input": 100, "output": 50, "cacheRead": 30, "cacheWrite": 10, "reasoning": 15, "totalTokens": 190}
+            }}),
+            // Duplicate msg1 must be deduplicated
+            json!({"type": "message", "id": "msg1", "timestamp": ts, "message": {
+                "role": "assistant",
+                "model": "step-5",
+                "usage": {"input": 100, "output": 50, "cacheRead": 30, "cacheWrite": 10, "reasoning": 15, "totalTokens": 190}
+            }}),
+            // Zero-token call must be excluded
+            json!({"type": "message", "id": "msg-zero", "timestamp": ts, "message": {
+                "role": "assistant",
+                "model": "step-5",
+                "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 0}
+            }}),
+            // Historical record outside date window
+            json!({"type": "message", "id": "old-msg", "timestamp": "2020-01-01T00:00:00.000Z", "message": {
+                "role": "assistant",
+                "model": "step-5",
+                "usage": {"input": 50, "output": 20, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 70}
+            }}),
+        ];
+        let content = rows.iter().map(|r| r.to_string() + "\n").collect::<String>();
+        fs::write(&file_path, &content).unwrap();
+
+        let actual = collect(home.path(), &["stepcode".into()]).unwrap();
+
+        assert_eq!(actual.len(), 1);
+        let r = &actual[0];
+        assert_eq!(r.client, "stepcode");
+        assert_eq!(r.model, "step-5");
+        assert_eq!(r.input, 100);
+        assert_eq!(r.output, 35); // 50 - 15
+        assert_eq!(r.cache_read, 30);
+        assert_eq!(r.cache_write, 10);
+        assert_eq!(r.reasoning, 15);
+
+        // Inconsistent totalTokens must error
+        let bad_file = log_dir.join("bad.jsonl");
+        let bad_row = json!({"type": "message", "id": "bad-total", "timestamp": ts, "message": {
+            "role": "assistant",
+            "model": "step-5",
+            "usage": {"input": 10, "output": 10, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 999}
+        }});
+        fs::write(&bad_file, bad_row.to_string() + "\n").unwrap();
+        assert!(collect(home.path(), &["stepcode".into()]).is_err());
     }
     #[test]
     fn zcode_text_is_not_token_usage_and_cache_total_is_authoritative() {
@@ -1149,5 +1696,223 @@ mod tests {
             .execute_batch("CREATE TABLE unrelated(id)")
             .unwrap();
         assert!(collect(home.path(), &["zcode".into()]).is_err());
+    }
+    #[test]
+    fn raccoon_local_chat_extracts_usage_metadata_and_stages() {
+        let home = tempfile::tempdir().unwrap();
+        let db_path = home
+            .path()
+            .join("Library/Application Support/office-raccoon/local-chat.sqlite3");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+             CREATE TABLE messages (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               session_id TEXT NOT NULL,
+               role TEXT NOT NULL,
+               type TEXT,
+               turn_id TEXT,
+               active INTEGER NOT NULL DEFAULT 1,
+               created_at_ms INTEGER,
+               updated_at_ms INTEGER,
+               payload_json TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        let day = model::today().to_string();
+        let iso = format!("{day}T02:00:01Z");
+        let ms = DateTime::parse_from_rfc3339(&iso)
+            .unwrap()
+            .timestamp_millis();
+        conn.execute(
+            "INSERT INTO sessions(id, payload_json) VALUES (?1, ?2)",
+            rusqlite::params![
+                "s1",
+                r#"{"workspace_binding":{"modelBinding":{"model":"sn-glm-5-3-flash"}}}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, payload_json) VALUES (?1, ?2)",
+            rusqlite::params![
+                "s2",
+                r#"{"clientBinding":{"modelBinding":{"model":"sn-sensenova-6-8-flash"}}}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, type, turn_id, active, created_at_ms, updated_at_ms, payload_json) VALUES (?1,'assistant','think','t1',1,?2,?2,?3)",
+            rusqlite::params![
+                "s1",
+                ms,
+                format!(r#"{{"usage_metadata":{{"token_usage":{{"promptTokens":1000,"completionTokens":200,"totalTokens":1200}},"completed_at":{ms}}}}}"#)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, type, turn_id, active, created_at_ms, updated_at_ms, payload_json) VALUES (?1,'assistant','local_agent_progress','t1',1,?2,?2,?3)",
+            rusqlite::params![
+                "s1",
+                ms,
+                serde_json::json!({"content": serde_json::json!({"usage":{"tokenUsage":{"promptTokens":1000,"completionTokens":200,"totalTokens":1200}},"updatedAt": ms - 10}).to_string()}).to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, type, turn_id, active, created_at_ms, updated_at_ms, payload_json) VALUES (?1,'assistant','text','t2',1,?2,?2,?3)",
+            rusqlite::params![
+                "s2",
+                ms,
+                format!(r#"{{"stages":[{{"type":"local_agent_progress","content":{{"usage":{{"tokenUsage":{{"promptTokens":500,"completionTokens":50,"totalTokens":550}}}},"updatedAt":{ms}}}}}]}}"#)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, type, turn_id, active, created_at_ms, updated_at_ms, payload_json) VALUES (?1,'assistant','think','t3',0,?2,?2,?3)",
+            rusqlite::params![
+                "s1",
+                ms,
+                format!(r#"{{"usage_metadata":{{"token_usage":{{"promptTokens":9999,"completionTokens":9999,"totalTokens":19998}},"completed_at":{ms}}}}}"#)
+            ],
+        )
+        .unwrap();
+        assert_eq!(detect(home.path())["raccoon"], "found");
+        let rows = collect(home.path(), &["raccoon".into()]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].client, "raccoon");
+        assert_eq!(rows[0].model, "sn-glm-5-3-flash");
+        assert_eq!(rows[0].input, 1000);
+        assert_eq!(rows[0].output, 200);
+        assert_eq!(rows[1].model, "sn-sensenova-6-8-flash");
+        assert_eq!(rows[1].input, 500);
+        assert_eq!(rows[1].output, 50);
+
+        conn.execute(
+            "INSERT INTO messages(session_id, role, type, turn_id, active, created_at_ms, updated_at_ms, payload_json) VALUES (?1,'assistant','think','bad1',1,?2,?2,?3)",
+            rusqlite::params![
+                "s1",
+                ms,
+                format!(r#"{{"usage_metadata":{{"token_usage":{{"promptTokens":100,"completionTokens":50,"totalTokens":999}},"completed_at":{ms}}}}}"#)
+            ],
+        )
+        .unwrap();
+        assert!(collect(home.path(), &["raccoon".into()]).is_err());
+    }
+    #[test]
+    fn minimax_combines_v1_sqlite_and_v2_messages_dedupes_and_rejects_bad_total() {
+        let home = tempfile::tempdir().unwrap();
+        let mm_dir = home.path().join(".minimax");
+        fs::create_dir_all(&mm_dir).unwrap();
+        let ms = DateTime::parse_from_rfc3339(&format!("{}T02:00:00.000Z", model::today()))
+            .unwrap()
+            .timestamp_millis();
+
+        let db_path = mm_dir.join("sqlite.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE token_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                framework_type TEXT NOT NULL,
+                turn_id TEXT,
+                model TEXT,
+                ts INTEGER NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO token_usage(session_id, agent_name, framework_type, turn_id, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens) VALUES ('mvs_1', 'coder', 'opencode', 'msg_1', 'minimax/MiniMax-M2.7', ?1, 2000, 150, 0, 500, 0)",
+            rusqlite::params![ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO token_usage(session_id, agent_name, framework_type, turn_id, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens) VALUES ('mvs_old', 'coder', 'opencode', 'msg_old', 'minimax/MiniMax-M2.7', 1577836800000, 999, 99, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        let session_dir = mm_dir.join("v2/sessions/2026/10/19/15-35-20-session_abc");
+        fs::create_dir_all(&session_dir).unwrap();
+        let v2_msg = json!({
+            "message_id": "msg-v2-1",
+            "turn_id": "t1",
+            "message": {
+                "role": "assistant",
+                "model": "MiniMax-M3.1-Flash",
+                "timestamp": ms,
+                "usage": {"input": 3000, "output": 200, "cacheRead": 1000, "cacheWrite": 50, "totalTokens": 4250}
+            }
+        });
+        let v2_zero = json!({
+            "message_id": "msg-v2-zero",
+            "turn_id": "t2",
+            "message": {
+                "role": "assistant",
+                "model": "MiniMax-M3.1-Flash",
+                "timestamp": ms,
+                "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0}
+            }
+        });
+        fs::write(
+            session_dir.join("messages.jsonl"),
+            format!("{}\n{}\n{}\n", v2_msg, v2_msg, v2_zero),
+        )
+        .unwrap();
+        fs::write(
+            session_dir.join("ledger.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "message_id": "msg-ledger",
+                    "message": {
+                        "role": "assistant",
+                        "model": "MiniMax-M3.1-Flash",
+                        "timestamp": ms,
+                        "usage": {"input": 9999, "output": 999, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 10998}
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(detect(home.path())["minimax"], "found");
+        let rows = collect(home.path(), &["minimax".into()]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].client, "minimax");
+        assert_eq!(rows[0].model, "MiniMax-M3.1-Flash");
+        assert_eq!(rows[0].input, 3000);
+        assert_eq!(rows[0].output, 200);
+        assert_eq!(rows[0].cache_read, 1000);
+        assert_eq!(rows[0].cache_write, 50);
+        assert_eq!(rows[0].unavailable, vec!["reasoning"]);
+        assert_eq!(rows[1].model, "minimax/MiniMax-M2.7");
+        assert_eq!(rows[1].input, 2000);
+        assert_eq!(rows[1].output, 150);
+        assert_eq!(rows[1].cache_read, 500);
+
+        fs::write(
+            session_dir.join("messages.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "message_id": "msg-bad",
+                    "message": {
+                        "role": "assistant",
+                        "model": "MiniMax-M3.1-Flash",
+                        "timestamp": ms,
+                        "usage": {"input": 10, "output": 10, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 999}
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        assert!(collect(home.path(), &["minimax".into()]).is_err());
     }
 }

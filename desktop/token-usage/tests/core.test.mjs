@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { UsageController, siteOrigin, summary } from "../core.mjs";
+import { UsageController, siteOrigin, summary, request } from "../core.mjs";
 const id = "11111111-1111-4111-8111-111111111111";
 const snapshot = {
   rows: [
@@ -273,4 +273,69 @@ test("a late profile cannot restore a logged out account", async () => {
   assert.equal(c.state().linked, false);
   assert.equal(c.state().avatarUrl, "");
   assert.equal(c.state().nickname, "");
+});
+test("request surfaces underlying cause details and supports custom fetchImpl", async () => {
+  const cause = Object.assign(new Error("connect ETIMEDOUT"), {
+    code: "ETIMEDOUT",
+  });
+  await assert.rejects(
+    () =>
+      request(
+        "https://changzhouai.club",
+        "/api/token-usage/sync",
+        { ok: true },
+        "tok",
+        "POST",
+        async () => {
+          throw new TypeError("fetch failed", { cause });
+        },
+      ),
+    (err) => err.message === "fetch failed (ETIMEDOUT)" && err.cause?.cause === cause,
+  );
+  const ok = await request(
+    "https://changzhouai.club",
+    "/api/token-usage/sync",
+    { ok: true },
+    "tok",
+    "POST",
+    async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  );
+  assert.deepEqual(ok, { ok: true });
+});
+test("sync keeps local hours while omitting hours from /api/token-usage/sync payload", async () => {
+  let uploaded;
+  const today = new Date().toISOString().slice(0, 10);
+  const withHours = {
+    version: 1,
+    collector: "club-usage@1",
+    captured_at: new Date().toISOString(),
+    rows: [{ ...snapshot.rows[0], date: today }],
+    hours: [
+      {
+        hour: `${today} 10:00`,
+        clients: ["codex"],
+        models: ["fixture-model"],
+        input: 10,
+        output: 5,
+        cache_read: 0,
+        cache_write: 0,
+      },
+    ],
+  };
+  const { c } = fixture({
+    settings: { token: "tok", enabled: true },
+    collect: async () => withHours,
+    api: async (_site, path, body) => {
+      if (path === "/api/token-usage/sync") uploaded = body;
+      return { ok: true };
+    },
+  });
+  await c.sync();
+  assert.equal(c.state().snapshot.hours.length, 1);
+  assert.equal(Object.hasOwn(uploaded, "hours"), false);
+  assert.equal(uploaded.rows.length, 1);
 });

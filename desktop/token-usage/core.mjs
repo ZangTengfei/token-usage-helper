@@ -56,17 +56,36 @@ export function summary(snapshot, now = new Date()) {
   }
   return result;
 }
-export async function request(site, path, body, token, method = "POST") {
-  const response = await fetch(siteOrigin(site) + path, {
-    method,
-    redirect: "error",
-    signal: AbortSignal.timeout(20_000),
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
+export async function request(
+  site,
+  path,
+  body,
+  token,
+  method = "POST",
+  fetchImpl = fetch,
+) {
+  let response;
+  try {
+    response = await fetchImpl(siteOrigin(site) + path, {
+      method,
+      redirect: "error",
+      signal: AbortSignal.timeout(20_000),
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  } catch (err) {
+    const cause = err?.cause;
+    const detail =
+      cause?.code || cause?.message
+        ? ` (${cause.code || cause.message})`
+        : "";
+    throw new Error(`${err?.message || "网络请求失败"}${detail}`, {
+      cause: err,
+    });
+  }
   let data;
   try {
     data = await response.json();
@@ -383,10 +402,11 @@ export class UsageController {
       this.stage = "uploading";
       this.message = "本机统计已保存，正在上传社区…";
       this.emit();
+      const { hours: _hours, ...uploadSnapshot } = snapshot;
       const result = await this.api(
         this.settings.site,
         "/api/token-usage/sync",
-        snapshot,
+        uploadSnapshot,
         token,
       );
       if (result.ok !== true)
