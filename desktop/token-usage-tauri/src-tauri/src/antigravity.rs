@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 enum PbVal<'a> {
@@ -268,29 +268,19 @@ pub fn collect_fallback(home: &Path, gemini_cli_home: Option<&Path>) -> (Vec<Row
             if path.extension().and_then(|e| e.to_str()) != Some("db") {
                 continue;
             }
-            let mtime_secs = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64);
-
             let Some((conn, _stage_guard)) = open_db(&path) else {
                 continue;
             };
 
             let mut step_ts: HashMap<String, i64> = HashMap::new();
-            let mut max_step_ts: Option<i64> = None;
             if let Ok(mut stmt) = conn.prepare("SELECT metadata FROM steps WHERE metadata IS NOT NULL")
             {
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
                         if let Ok(blob) = row.get::<_, Vec<u8>>(0) {
                             let (rid, ts) = parse_step_metadata(&blob);
-                            if let Some(t) = ts {
-                                max_step_ts = Some(max_step_ts.map_or(t, |m| m.max(t)));
-                                if let Some(id) = rid {
-                                    step_ts.insert(id, t);
-                                }
+                            if let (Some(id), Some(t)) = (rid, ts) {
+                                step_ts.insert(id, t);
                             }
                         }
                     }
@@ -317,9 +307,7 @@ pub fn collect_fallback(home: &Path, gemini_cli_home: Option<&Path>) -> (Vec<Row
                 }
                 let ts = turn
                     .ts_secs
-                    .or_else(|| turn.resp_id.as_ref().and_then(|id| step_ts.get(id).copied()))
-                    .or(max_step_ts)
-                    .or(mtime_secs);
+                    .or_else(|| turn.resp_id.as_ref().and_then(|id| step_ts.get(id).copied()));
                 let Some(ts) = ts else {
                     continue;
                 };

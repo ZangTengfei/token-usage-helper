@@ -136,6 +136,7 @@ impl Store {
         if let Some(s) = settings.snapshot.as_mut() {
             s.rows
                 .retain(|r| r.date >= model::first() && r.date <= model::today().to_string());
+            s.prune_stale_hours();
             if s.validate().is_err() {
                 settings.snapshot = None;
                 message = "旧版统计格式无法直接迁移，请重新读取本机记录。".into();
@@ -308,11 +309,18 @@ impl Store {
         let response = match send(&self.client).await {
             Ok(response) => response,
             // The configured proxy may be unreachable (e.g. a proxy app that is not
-            // running). Retry once without it so uploads do not fail needlessly.
-            Err(_) => send(&self.direct).await.map_err(|_| ApiError {
+            // running). Only retry direct on connection failure so post-send timeouts
+            // cannot duplicate non-idempotent POST requests.
+            Err(err) if err.is_connect() => send(&self.direct).await.map_err(|_| ApiError {
                 status: 0,
                 message: "暂时无法连接社区，请检查网络后重试。".into(),
             })?,
+            Err(_) => {
+                return Err(ApiError {
+                    status: 0,
+                    message: "暂时无法连接社区，请检查网络后重试。".into(),
+                });
+            }
         };
         let status = response.status();
         let value: Value = response.json().await.map_err(|_| ApiError {
@@ -626,6 +634,7 @@ impl Store {
             });
         let first = model::first();
         snapshot.rows.retain(|r| r.date >= first);
+        snapshot.prune_stale_hours();
         snapshot.captured_at = model::now();
         let message = crate::cursor_csv::import(
             &self.path.with_file_name("cursor.sqlite3"),

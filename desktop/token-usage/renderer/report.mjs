@@ -1025,6 +1025,7 @@ export function renderReport(current) {
     current.lastCollectedAt,
     state,
     todayISO(),
+    Math.floor(Date.now() / 3_600_000),
   ]);
   if (key === signature) return;
   signature = key;

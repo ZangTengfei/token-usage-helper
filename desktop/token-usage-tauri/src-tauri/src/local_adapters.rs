@@ -737,7 +737,8 @@ fn walk(
                     continue;
                 }
                 let id = r
-                    .get("message_id")
+                    .get("turn_id")
+                    .or_else(|| r.get("message_id"))
                     .or_else(|| message.get("id"))
                     .or_else(|| r.get("uuid"))
                     .or_else(|| r.get("id"))
@@ -759,7 +760,7 @@ fn walk(
                 } else if client == "stepcode" {
                     "stepcode"
                 } else if client == "minimax" {
-                    "v2"
+                    "minimax"
                 } else {
                     "zcode"
                 };
@@ -1188,7 +1189,7 @@ pub fn collect(home: &Path, clients: &[String]) -> Result<Vec<Row>, String> {
                     });
                     calls.add(
                         client,
-                        "v1",
+                        "minimax",
                         call_id,
                         r["session_id"].as_str().unwrap_or(""),
                         &r["ts"],

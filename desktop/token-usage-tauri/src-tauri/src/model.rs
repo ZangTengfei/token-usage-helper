@@ -114,6 +114,15 @@ pub struct Snapshot {
     pub hours: Vec<HourRow>,
 }
 impl Snapshot {
+    pub fn prune_stale_hours(&mut self) {
+        let window_start = (today() - Duration::days(1)).to_string();
+        let window_end = today().to_string();
+        self.hours.retain(|h| {
+            h.hour
+                .get(..10)
+                .is_some_and(|d| d >= window_start.as_str() && d <= window_end.as_str())
+        });
+    }
     pub fn for_upload(&self) -> Self {
         let mut upload = self.clone();
         upload.hours.clear();
@@ -600,5 +609,47 @@ mod tests {
         assert!(serialized.get("hours").is_none());
         assert_eq!(serialized["rows"].as_array().unwrap().len(), 1);
         assert_eq!(s.hours.len(), 1);
+    }
+    #[test]
+    fn prune_stale_hours_drops_expired_hours_and_keeps_recent() {
+        let mut s = normalize_graph(graph("codex")).unwrap();
+        let stale_day = (today() - Duration::days(3)).to_string();
+        let yesterday = (today() - Duration::days(1)).to_string();
+        let today_str = today().to_string();
+        s.hours = vec![
+            HourRow {
+                hour: format!("{stale_day} 23:00"),
+                clients: vec!["codex".into()],
+                models: vec!["model".into()],
+                input: 50,
+                output: 10,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            HourRow {
+                hour: format!("{yesterday} 23:00"),
+                clients: vec!["codex".into()],
+                models: vec!["model".into()],
+                input: 100,
+                output: 20,
+                cache_read: 0,
+                cache_write: 0,
+            },
+            HourRow {
+                hour: format!("{today_str} 10:00"),
+                clients: vec!["codex".into()],
+                models: vec!["model".into()],
+                input: 200,
+                output: 30,
+                cache_read: 0,
+                cache_write: 0,
+            },
+        ];
+        assert!(s.validate().is_err());
+        s.prune_stale_hours();
+        assert_eq!(s.hours.len(), 2);
+        assert_eq!(s.hours[0].hour, format!("{yesterday} 23:00"));
+        assert_eq!(s.hours[1].hour, format!("{today_str} 10:00"));
+        assert!(s.validate().is_ok());
     }
 }

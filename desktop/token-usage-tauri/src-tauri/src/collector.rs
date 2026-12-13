@@ -472,6 +472,7 @@ pub(crate) async fn collect_with_options(
         crate::local_adapters::collect(&source, &local)?
     };
     let mut collected_hours = Vec::new();
+    let mut hourly_batches = Vec::new();
     let batch_result = async {
         for batch in batches {
             let _ = std::fs::remove_file(&output);
@@ -486,11 +487,7 @@ pub(crate) async fn collect_with_options(
             match run_tokscale_batch(executable, &output, &batch, deadline).await {
                 Ok(batch_rows) => {
                     rows.extend(batch_rows);
-                    // 小时数据与日粒度同源同口径（同一批次、同一 --home / CODEX_HOME）；
-                    // hourly 暂无 --offline 参数，失败时静默降级，不阻断采集。
-                    if let Ok(hours) = run_hourly(executable, &batch, dir.path(), deadline).await {
-                        collected_hours.push(hours);
-                    }
+                    hourly_batches.push(batch);
                 }
                 // Only fall back to individual runs when a non-paired multi-source
                 // cold scan times out, bounded by the overall collect deadline.
@@ -507,14 +504,20 @@ pub(crate) async fn collect_with_options(
                                 .await
                                 .map_err(BatchError::into_message)?,
                         );
-                        if let Ok(hours) =
-                            run_hourly(executable, &single, dir.path(), deadline).await
-                        {
-                            collected_hours.push(hours);
-                        }
+                        hourly_batches.push(single);
                     }
                 }
                 Err(err) => return Err(err.into_message()),
+            }
+        }
+        // 小时数据与日粒度同源同口径（同一批次、同一 --home / CODEX_HOME）；
+        // 在所有日维度批次完成后仅用剩余预算采集，避免挤占日维度采集时间，失败静默降级。
+        for batch in hourly_batches {
+            if tokio::time::Instant::now() + Duration::from_secs(5) >= deadline {
+                break;
+            }
+            if let Ok(hours) = run_hourly(executable, &batch, dir.path(), deadline).await {
+                collected_hours.push(hours);
             }
         }
         Ok::<(), String>(())

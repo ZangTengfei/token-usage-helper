@@ -95,9 +95,10 @@ pub async fn download(
     };
     let mut response = match attempt(&client).await {
         Ok(response) => response,
-        // Retry without the configured proxy so a stopped proxy app cannot block
-        // a resume after the client restarts without user action.
-        Err(_) => attempt(&direct).await.map_err(|_| NET)?,
+        // Retry without the configured proxy only on connection failure so a
+        // stopped proxy app cannot block a resume without bypassing timeouts.
+        Err(err) if err.is_connect() => attempt(&direct).await.map_err(|_| NET)?,
+        Err(_) => return Err(NET),
     };
     if response.status() == StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
         return verified();

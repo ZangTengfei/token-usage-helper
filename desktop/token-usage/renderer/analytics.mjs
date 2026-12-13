@@ -322,9 +322,7 @@ export function hourlyReport(hours, now = new Date()) {
   }
   return {
     slots,
-    hasData: [...map.values()].some(
-      (item) => item.input + item.output + item.cache_read + item.cache_write > 0,
-    ),
+    hasData: slots.some((s) => s.tokens > 0),
   };
 }
 

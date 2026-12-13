@@ -645,7 +645,7 @@ export async function collectLocalSources(
             const callId = (typeof r.turn_id === "string" && r.turn_id.trim()) ? r.turn_id.trim() : String(r.id);
             add(
               client,
-              "v1",
+              "minimax",
               callId,
               r.session_id || "",
               r.ts,
@@ -814,9 +814,9 @@ export async function collectLocalSources(
                     : client === "stepcode"
                       ? "stepcode"
                       : client === "minimax"
-                        ? "v2"
+                        ? "minimax"
                         : "zcode",
-                r.message_id || message.id || r.uuid || r.id || `turn:${callIndex}`,
+                r.turn_id || r.message_id || message.id || r.uuid || r.id || `turn:${callIndex}`,
                 session,
                 r.timestamp || message.timestamp,
                 model,

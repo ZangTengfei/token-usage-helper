@@ -253,7 +253,9 @@ export function mergeHours(groups) {
   const hours = [...merged.values()].sort((a, b) => (a.hour < b.hour ? -1 : 1));
   return hours.length <= 48 ? hours : [];
 }
-async function runHourly(executable, group, directory, windowsNpx) {
+async function runHourly(executable, group, directory, windowsNpx, timeoutMs = 180_000) {
+  const waitMs = Math.min(180_000, timeoutMs);
+  if (waitMs <= 0) return [];
   const { until } = dateWindow();
   const start = new Date(`${until}T00:00:00Z`);
   start.setUTCDate(start.getUTCDate() - 1);
@@ -295,7 +297,7 @@ async function runHourly(executable, group, directory, windowsNpx) {
     stdout = (stdout + data.toString()).slice(-2_000_000);
   });
   const code = await new Promise((accept) => {
-    const timer = setTimeout(() => child.kill(), 180_000);
+    const timer = setTimeout(() => child.kill(), waitMs);
     child.on("error", () => accept(-1));
     child.on("close", (value) => {
       clearTimeout(timer);
@@ -1485,13 +1487,11 @@ export async function collect(
       return snapshot.rows;
     }
 
+    const hourlyBatches = [];
     for (const batch of batches) {
       try {
         rows.push(...(await runBatch(batch)));
-        // 小时数据与日粒度同源同口径（同批次 client、同 --home / CODEX_HOME）；失败静默降级为空。
-        collectedHours.push(
-          ...(await runHourly(executable, batch, directory, windowsNpx)),
-        );
+        hourlyBatches.push(batch);
       } catch (err) {
         const paired =
           batch.clients.every((c) => c === "claude" || c === "opencode") ||
@@ -1500,14 +1500,21 @@ export async function collect(
           for (const client of batch.clients) {
             const single = { clients: [client], home: batch.home };
             rows.push(...(await runBatch(single)));
-            collectedHours.push(
-              ...(await runHourly(executable, single, directory, windowsNpx)),
-            );
+            hourlyBatches.push(single);
           }
         } else {
           throw err;
         }
       }
+    }
+    // 小时数据与日粒度同源同口径（同批次 client、同 --home / CODEX_HOME）；
+    // 在所有日维度批次完成后仅用剩余预算采集，避免挤占日维度采集时间，失败静默降级为空。
+    for (const batch of hourlyBatches) {
+      const leftMs = remainingMs();
+      if (leftMs < 5_000) break;
+      collectedHours.push(
+        ...(await runHourly(executable, batch, directory, windowsNpx, leftMs)),
+      );
     }
 
     rows.sort(
