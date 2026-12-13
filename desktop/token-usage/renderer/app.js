@@ -592,6 +592,103 @@ function changeView(next) {
         current.message.startsWith("来源设置已保存"));
   window.scrollTo({ top: 0 });
 }
+function sanitizeDiagnosticText(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [已脱敏]")
+    .replace(/\/Users\/[^/\s]+/g, "/Users/[用户]")
+    .replace(/\/home\/[^/\s]+/g, "/home/[用户]")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s]+/g, "C:\\Users\\[用户]");
+}
+
+function formatBatchSummary(batch) {
+  if (!batch) return "未记录";
+  const parts = [`共 ${batch.rows ?? 0} 条`];
+  if (batch.minDate && batch.maxDate) {
+    parts.push(`日期 ${batch.minDate} ~ ${batch.maxDate}`);
+  }
+  if (Array.isArray(batch.clients) && batch.clients.length) {
+    const names = batch.clients.map((id) => CLIENTS[id] || id);
+    const preview = names.slice(0, 6).join("、");
+    parts.push(
+      names.length > 6
+        ? `来源 ${preview} 等 ${names.length} 个`
+        : `来源 ${preview}`,
+    );
+  }
+  if (batch.collector) parts.push(`采集器 ${batch.collector}`);
+  return parts.join(" · ");
+}
+
+function formatDiagnostics(state, err) {
+  const batch = err.batch || {};
+  const lines = [
+    `=== AI Club Token 用量助手诊断信息（已脱敏） ===`,
+    `时间: ${err.occurredAt || new Date().toISOString()}`,
+    `客户端版本: v${String(state.version || "").replace(/ · Tauri$/, "")}`,
+    `站点: ${state.site || ""}`,
+    `阶段: ${err.stage || "uploading"}`,
+    `HTTP 状态码: ${err.httpStatus === 0 ? "0 (网络不可达)" : (err.httpStatus ?? "—")}`,
+    `服务端错误码: ${err.serverCode || "未返回"}`,
+    `请求 ID: ${err.requestId || "未返回"}`,
+    `统计来源: ${err.clientLabel || (err.clients?.length ? err.clients.map((c) => CLIENTS[c] || c).join("、") : "未指定")}`,
+    `异常日期: ${err.date || "未指定"}`,
+    `异常字段: ${err.field || "未指定"}`,
+    `失败原因: ${sanitizeDiagnosticText(err.reason || err.rawMessage || "")}`,
+    `失败批次: ${formatBatchSummary(batch)}`,
+  ];
+  return lines.join("\n");
+}
+
+function appendDefinition(dl, label, value) {
+  if (!value) return;
+  const dt = element("dt", label);
+  const dd = element("dd", value);
+  dl.append(dt, dd);
+}
+
+function renderUploadError(state) {
+  const box = $("upload-error");
+  const err = state?.uploadError;
+  if (!err) {
+    box.hidden = true;
+    return false;
+  }
+  box.hidden = false;
+  $("upload-error-title").textContent = `⚠️ ${err.title || "本机统计已保存，上传失败"}`;
+  const fields = $("upload-error-fields");
+  fields.replaceChildren();
+  const sourceText =
+    err.clientLabel ||
+    (Array.isArray(err.clients) && err.clients.length
+      ? err.clients.map((id) => CLIENTS[id] || id).join("、")
+      : "");
+  appendDefinition(fields, "统计来源", sourceText);
+  appendDefinition(fields, "异常日期", err.date);
+  appendDefinition(fields, "异常字段", err.field);
+  appendDefinition(fields, "失败原因", err.reason || err.rawMessage);
+  appendDefinition(fields, "处理建议", err.suggestion);
+
+  const meta = $("upload-error-meta");
+  meta.replaceChildren();
+  appendDefinition(
+    meta,
+    "HTTP 状态码",
+    err.httpStatus === 0
+      ? "网络不可达 (0)"
+      : err.httpStatus != null
+        ? String(err.httpStatus)
+        : "—",
+  );
+  appendDefinition(meta, "服务端错误码", err.serverCode || "未返回");
+  appendDefinition(meta, "请求 ID", err.requestId || "未返回");
+  appendDefinition(meta, "失败批次", formatBatchSummary(err.batch));
+
+  $("error-retry").hidden = !state.linked;
+  $("error-retry").disabled = !!state.busy;
+  return true;
+}
+
 function render(state) {
   current = state;
   if (board.site !== state.site) {
@@ -613,7 +710,9 @@ function render(state) {
     : state.linked
       ? "读取并同步"
       : "读取本机记录";
+  const hasUploadError = renderUploadError(state);
   $("message").hidden =
+    hasUploadError ||
     !state.message ||
     (view === "sources" &&
       state.sourcesChanged &&
@@ -664,26 +763,53 @@ function render(state) {
   $("sync-footer").textContent =
     `本机读取 ${when(state.lastCollectedAt)} · 成功上传 ${when(state.lastSyncedAt)}`;
   $("sources-pending").hidden = !state.sourcesChanged;
+  const uploadErr = state.uploadError;
+  const uploadErrClients = new Set(
+    [uploadErr?.client, ...(uploadErr?.clients || [])].filter(Boolean),
+  );
   for (const id of Object.keys(CLIENTS)) {
     const toggle = $("source-" + id),
-      status = state.sourceStatus?.[id];
+      status = state.sourceStatus?.[id],
+      row = $("source-row-" + id),
+      badge = $("source-badge-" + id);
     if (!state.busy)
       toggle.checked =
         state.sources?.[id] ?? DEFAULT_CLIENTS.includes(id);
     toggle.disabled = state.busy;
+    const isUploadAnomaly = uploadErrClients.has(id);
+    const isReadAnomaly = status?.state === "error";
+    if (isUploadAnomaly) {
+      badge.hidden = false;
+      badge.textContent = "上传异常";
+      badge.className = "source-badge is-error";
+      row.classList.add("is-anomaly");
+    } else if (isReadAnomaly) {
+      badge.hidden = false;
+      badge.textContent = "读取异常";
+      badge.className = "source-badge is-warn";
+      row.classList.add("is-anomaly");
+    } else {
+      badge.hidden = true;
+      badge.textContent = "";
+      row.classList.remove("is-anomaly");
+    }
     $("source-detected-" + id).textContent = id === "cursor" ? "从 Cursor Usage 页面导出 CSV 后导入" :
       {
         found: "检测到本机记录目录",
         absent: "默认位置未检测到目录",
         unavailable: "目录暂不可访问",
       }[state.detectedSources?.[id]] || "等待目录检测";
-    $("source-status-" + id).textContent = !toggle.checked
+    let statusText = !toggle.checked
       ? "已关闭"
       : !status
         ? { absent: "默认位置未检测到目录", unavailable: "目录暂不可访问" }[
             state.detectedSources?.[id]
           ] || "尚未读取"
         : `${{ found: `发现 ${status.rows} 条每日模型统计`, empty: "未发现可用记录", missing: "既有记录未读到，已保留原统计", error: "本次读取未完成，已保留原统计" }[status.state]} · ${when(status.checkedAt)}`;
+    if (isUploadAnomaly && uploadErr?.reason) {
+      statusText += ` · 异常：${uploadErr.reason}`;
+    }
+    $("source-status-" + id).textContent = statusText;
     toggle.title = $("source-detected-" + id).textContent;
   }
   $("cursor-import").disabled = state.busy;
@@ -730,8 +856,13 @@ for (const [id, name] of Object.entries(CLIENTS)) {
   $("client").append(option);
   const row = element("label", undefined, "setting-row"),
     info = element("div", undefined, "source-copy"),
+    titleRow = element("div", undefined, "source-title-row"),
+    badge = element("span", "", "source-badge"),
     status = element("p", "尚未读取"),
     toggle = element("input");
+  row.id = "source-row-" + id;
+  badge.id = "source-badge-" + id;
+  badge.hidden = true;
   const detected = element("p", "等待目录检测", "sr-only");
   detected.id = "source-detected-" + id;
   status.id = "source-status-" + id;
@@ -748,7 +879,8 @@ for (const [id, name] of Object.entries(CLIENTS)) {
     await act("source", { client: id, enabled: toggle.checked });
     render(await window.clubUsage.state());
   };
-  info.append(element("b", name), detected, status);
+  titleRow.append(element("b", name), badge);
+  info.append(titleRow, detected, status);
   const note = {
     cursor: "同一份账号用量 CSV 只在一台电脑导入，避免跨设备重复累计",
     goose: "推理分项按总量差额推算",
@@ -777,6 +909,22 @@ for (const id of ["login", "settings-login", "reopen"])
 $("restore-connection").onclick = () => act("restore");
 $("settings-reconnect").onclick = () => act("login");
 $("sync").onclick = () => act("sync");
+$("error-retry").onclick = () => act("sync");
+$("error-copy").onclick = async () => {
+  if (!current?.uploadError) return;
+  const text = formatDiagnostics(current, current.uploadError);
+  try {
+    await navigator.clipboard.writeText(text);
+    const btn = $("error-copy");
+    btn.textContent = "已复制诊断信息";
+    setTimeout(() => {
+      if (btn.textContent === "已复制诊断信息") btn.textContent = "复制诊断信息";
+    }, 2000);
+  } catch {
+    $("message").hidden = false;
+    $("message").textContent = "未能写入剪贴板，请手动展开「查看详情」复制。";
+  }
+};
 $("collect").onclick = () => act("collect");
 $("cancel").onclick = () => act("cancel");
 $("pause").onclick = () => act("pause");

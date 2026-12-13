@@ -28,6 +28,7 @@ pub struct Data {
     pub busy: bool,
     pub stage: String,
     pub message: String,
+    pub upload_error: Option<Value>,
     pub detected: Value,
     last_attempt: Option<chrono::DateTime<chrono::Utc>>,
     last_profile_attempt: Option<chrono::DateTime<chrono::Utc>>,
@@ -43,10 +44,18 @@ pub struct Store {
     client: reqwest::Client,
     direct: reqwest::Client,
 }
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ApiError {
     pub status: u16,
     pub message: String,
+    pub code: Option<String>,
+    pub request_id: Option<String>,
+    pub client: Option<String>,
+    pub clients: Vec<String>,
+    pub date: Option<String>,
+    pub field: Option<String>,
+    pub reason: Option<String>,
+    pub suggestion: Option<String>,
 }
 fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
@@ -68,6 +77,136 @@ fn secret() -> String {
     let mut data = [0u8; 32];
     OsRng.fill_bytes(&mut data);
     URL_SAFE_NO_PAD.encode(data)
+}
+
+fn pick_str<'a>(sources: &[&'a Value], keys: &[&str]) -> Option<String> {
+    for src in sources {
+        for key in keys {
+            if let Some(s) = src.get(*key).and_then(|v| v.as_str()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.chars().take(300).collect());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_api_error(
+    status: u16,
+    value: &Value,
+    header_request_id: Option<String>,
+) -> ApiError {
+    let first_err = value
+        .get("errors")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .unwrap_or(&Value::Null);
+    let details = value
+        .get("details")
+        .or_else(|| value.get("detail"))
+        .unwrap_or(&Value::Null);
+    let sources = [value, details, first_err];
+    let message = pick_str(
+        &sources,
+        &["message", "error_description", "errorMessage"],
+    )
+    .unwrap_or_else(|| "社区操作未完成。".into());
+    let code = pick_str(&sources, &["code", "errorCode", "error"]);
+    let request_id = pick_str(&sources, &["requestId", "request_id", "traceId", "trace_id"])
+        .or(header_request_id);
+    let client = pick_str(&sources, &["client", "source", "tool"]);
+    let mut clients: Vec<String> = value
+        .get("clients")
+        .or_else(|| details.get("clients"))
+        .or_else(|| value.get("sources"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(c) = &client {
+        if !clients.contains(c) {
+            clients.insert(0, c.clone());
+        }
+    }
+    let date = pick_str(&sources, &["date", "day"]);
+    let field = pick_str(&sources, &["field", "column"]);
+    let reason = pick_str(&sources, &["reason"]);
+    let suggestion = pick_str(&sources, &["suggestion", "hint"]);
+    ApiError {
+        status,
+        message,
+        code,
+        request_id,
+        client,
+        clients,
+        date,
+        field,
+        reason,
+        suggestion,
+    }
+}
+
+fn build_upload_error(e: &ApiError, upload: &model::Snapshot) -> Value {
+    let local_issue = upload.validate_detailed().err();
+    let client = e
+        .client
+        .clone()
+        .or_else(|| local_issue.as_ref().and_then(|i| i.client.clone()));
+    let mut clients = e.clients.clone();
+    if let Some(c) = &client {
+        if !clients.contains(c) {
+            clients.insert(0, c.clone());
+        }
+    }
+    let date = e
+        .date
+        .clone()
+        .or_else(|| local_issue.as_ref().and_then(|i| i.date.clone()));
+    let field = e
+        .field
+        .clone()
+        .or_else(|| local_issue.as_ref().and_then(|i| i.field.clone()));
+    let reason = e
+        .reason
+        .clone()
+        .or_else(|| local_issue.as_ref().map(|i| i.reason.clone()))
+        .unwrap_or_else(|| e.message.clone());
+    let suggestion = e
+        .suggestion
+        .clone()
+        .or_else(|| local_issue.as_ref().map(|i| i.suggestion.clone()))
+        .unwrap_or_else(|| {
+            if e.status == 0 {
+                "请检查网络连接或代理设置后点击「重新同步」。".into()
+            } else if client.is_some() || date.is_some() || field.is_some() {
+                "请检查对应统计来源的本机记录与系统时间，修复后点击「重新同步」。".into()
+            } else {
+                "服务端未返回具体出错字段。可展开「查看详情」核对失败批次，或「复制诊断信息」反馈排查。".into()
+            }
+        });
+    json!({
+        "title": "本机统计已保存，上传失败",
+        "client": client,
+        "clientLabel": client.as_deref().map(model::client_label),
+        "clients": clients,
+        "date": date,
+        "field": field,
+        "reason": reason,
+        "suggestion": suggestion,
+        "httpStatus": e.status,
+        "serverCode": e.code,
+        "requestId": e.request_id,
+        "batch": upload.upload_batch_summary(),
+        "stage": "uploading",
+        "occurredAt": model::now(),
+        "rawMessage": e.message,
+    })
 }
 
 impl Store {
@@ -201,6 +340,7 @@ impl Store {
                 busy: false,
                 stage: "idle".into(),
                 message,
+                upload_error: None,
                 detected,
                 last_attempt: None,
                 last_profile_attempt: None,
@@ -299,7 +439,7 @@ impl Store {
     pub fn state(&self, app: &AppHandle) -> Value {
         let d = self.inner.lock().unwrap();
         let s = &d.settings;
-        json!({"site":s.site,"linked":d.token.is_some(),"credentialPending":d.credential_pending,"nickname":s.nickname,"avatarUrl":model::safe_avatar_url(&s.avatar_url),"enabled":s.enabled,"busy":d.busy,"message":d.message,"lastSyncedAt":s.last_synced_at,"summary":null,"snapshot":s.snapshot,"lastCollectedAt":s.last_collected_at,"pendingUpload":s.pending_upload,"sources":s.sources,"sourceStatus":s.source_status,"sourcesChanged":s.sources_changed,"detectedSources":d.detected,"stage":d.stage,"connection":d.pending.as_ref().map(|p|json!({"code":p.code,"expiresAt":p.expires_at})),"version":env!("CARGO_PKG_VERSION"),"packaged":true,"launchAtLogin":app.autolaunch().is_enabled().unwrap_or(false)})
+        json!({"site":s.site,"linked":d.token.is_some(),"credentialPending":d.credential_pending,"nickname":s.nickname,"avatarUrl":model::safe_avatar_url(&s.avatar_url),"enabled":s.enabled,"busy":d.busy,"message":d.message,"uploadError":d.upload_error,"lastSyncedAt":s.last_synced_at,"summary":null,"snapshot":s.snapshot,"lastCollectedAt":s.last_collected_at,"pendingUpload":s.pending_upload,"sources":s.sources,"sourceStatus":s.source_status,"sourcesChanged":s.sources_changed,"detectedSources":d.detected,"stage":d.stage,"connection":d.pending.as_ref().map(|p|json!({"code":p.code,"expiresAt":p.expires_at})),"version":env!("CARGO_PKG_VERSION"),"packaged":true,"launchAtLogin":app.autolaunch().is_enabled().unwrap_or(false)})
     }
     pub fn emit(&self, app: &AppHandle) {
         let _ = app.emit("usage-changed", self.state(app));
@@ -339,29 +479,38 @@ impl Store {
             Err(err) if err.is_connect() => send(&self.direct).await.map_err(|_| ApiError {
                 status: 0,
                 message: "暂时无法连接社区，请检查网络后重试。".into(),
+                code: Some("NETWORK_ERROR".into()),
+                ..Default::default()
             })?,
             Err(_) => {
                 return Err(ApiError {
                     status: 0,
                     message: "暂时无法连接社区，请检查网络后重试。".into(),
+                    code: Some("NETWORK_ERROR".into()),
+                    ..Default::default()
                 });
             }
         };
         let status = response.status();
+        let header_request_id = ["x-request-id", "x-vercel-id", "cf-ray", "x-trace-id", "x-amzn-requestid"]
+            .iter()
+            .find_map(|name| {
+                response
+                    .headers()
+                    .get(*name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
         let value: Value = response.json().await.map_err(|_| ApiError {
             status: status.as_u16(),
             message: "社区返回了无效响应。".into(),
+            code: Some("INVALID_RESPONSE".into()),
+            request_id: header_request_id.clone(),
+            ..Default::default()
         })?;
         if !status.is_success() {
-            return Err(ApiError {
-                status: status.as_u16(),
-                message: value["message"]
-                    .as_str()
-                    .unwrap_or("社区操作未完成。")
-                    .chars()
-                    .take(300)
-                    .collect(),
-            });
+            return Err(parse_api_error(status.as_u16(), &value, header_request_id));
         }
         Ok(value)
     }
@@ -547,6 +696,7 @@ impl Store {
             let mut d = self.inner.lock().unwrap();
             d.last_attempt = Some(chrono::Utc::now());
             d.detected = collector::detect(&self.home);
+            d.upload_error = None;
             (
                 d.settings
                     .sources
@@ -614,7 +764,10 @@ impl Store {
         let upload = snapshot.for_upload();
         let omitted = snapshot.upload_omitted_clients();
         if upload.rows.is_empty() {
-            self.inner.lock().unwrap().settings.pending_upload = false;
+            let mut d = self.inner.lock().unwrap();
+            d.settings.pending_upload = false;
+            d.upload_error = None;
+            drop(d);
             self.save()?;
             self.message(format!(
                 "本机统计已保存；{} 暂无社区榜单，未上传。",
@@ -635,6 +788,7 @@ impl Store {
                 let mut d = self.inner.lock().unwrap();
                 d.settings.last_synced_at = Some(model::now());
                 d.settings.pending_upload = false;
+                d.upload_error = None;
                 drop(d);
                 self.save()
                     .map_err(|_| "社区已接收统计，但本机上传状态未保存。")?;
@@ -648,13 +802,27 @@ impl Store {
                 });
                 Ok(())
             }
-            Ok(_) => Err("本机统计已保存，社区尚未确认接收，请稍后重试。".into()),
+            Ok(_) => {
+                let err = ApiError {
+                    status: 200,
+                    message: "社区尚未确认接收，请稍后重试。".into(),
+                    code: Some("UNCONFIRMED_SYNC".into()),
+                    ..Default::default()
+                };
+                self.inner.lock().unwrap().upload_error = Some(build_upload_error(&err, &upload));
+                Err("本机统计已保存，社区尚未确认接收，请稍后重试。".into())
+            }
             Err(e) => {
                 if e.status == 401 {
-                    self.inner.lock().unwrap().settings.enabled = false;
+                    let mut d = self.inner.lock().unwrap();
+                    d.settings.enabled = false;
+                    d.upload_error = None;
+                    drop(d);
                     self.save()?;
                     Err("社区连接已失效，已暂停上传。请退出账号后重新登录；本机统计已保留。".into())
                 } else {
+                    let detail = build_upload_error(&e, &upload);
+                    self.inner.lock().unwrap().upload_error = Some(detail);
                     Err(format!("本机统计已保存，上传未完成：{}", e.message))
                 }
             }
@@ -765,6 +933,7 @@ impl Store {
                 d.settings.avatar_url.clear();
                 d.settings.last_synced_at = None;
                 d.settings.pending_upload = d.settings.snapshot.is_some();
+                d.upload_error = None;
             }
             self.save()?;
         }

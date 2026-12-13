@@ -133,6 +133,20 @@
           <button id="login" class="primary">登录社区 ↗</button>
         </div>
         <p id="message" role="status" class="message" hidden></p>
+        <section id="upload-error" class="upload-error" role="alert" hidden>
+          <div class="upload-error-head">
+            <b id="upload-error-title">⚠️ 本机统计已保存，上传失败</b>
+            <div class="upload-error-actions">
+              <button type="button" id="error-retry" class="primary">重新同步</button>
+              <button type="button" id="error-copy">复制诊断信息</button>
+            </div>
+          </div>
+          <dl id="upload-error-fields" class="upload-error-fields"></dl>
+          <details id="error-details-wrap" class="upload-error-details">
+            <summary>查看详情</summary>
+            <dl id="upload-error-meta" class="upload-error-meta"></dl>
+          </details>
+        </section>
         <div id="credential-notice" class="notice" hidden>
           <div><b>社区连接等待授权</b><p>本机记录可照常查看，恢复连接后继续同步。</p></div>
           <button id="restore-connection" class="primary">恢复社区连接</button>

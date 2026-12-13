@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { UsageController, siteOrigin, summary, request } from "../core.mjs";
+import { todayISO } from "../renderer/analytics.mjs";
 const id = "11111111-1111-4111-8111-111111111111";
 const snapshot = {
   rows: [
@@ -409,4 +410,84 @@ test("sync skips upload when every recorded source is not yet shared", async () 
   assert.equal(c.state().pendingUpload, false);
   assert.match(c.state().message, /暂无社区榜单/);
   assert.equal(c.state().snapshot.rows.length, 1);
+});
+
+test("upload failure preserves pendingUpload, surfaces structured error details, and clears on retry", async () => {
+  const today = todayISO();
+  const snap = {
+    version: 1,
+    collector: "club-usage@1",
+    captured_at: `${today}T10:00:00.000Z`,
+    rows: [
+      {
+        date: today,
+        client: "zcode",
+        model: "glm-5",
+        input: 100,
+        output: 20,
+        cache_read: 0,
+        cache_write: 0,
+        reasoning: 0,
+      },
+    ],
+  };
+  let shouldFail = true;
+  const c = new UsageController({
+    settings: {
+      token: "tok",
+      enabled: true,
+      sources: { zcode: true },
+    },
+    save: async () => {},
+    collect: async () => snap,
+    api: async (_site, path, _body, _token, _method, fetchImpl) => {
+      if (path !== "/api/token-usage/sync") return { ok: true };
+      if (shouldFail) {
+        return await request(
+          "https://changzhouai.club",
+          path,
+          {},
+          "tok",
+          "POST",
+          async () =>
+            new Response(
+              JSON.stringify({
+                message: "统计日期超过服务器当前日期",
+                code: "DATE_OUT_OF_RANGE",
+                client: "zcode",
+                date: "2026-12-14",
+                field: "date",
+                reason: "统计日期超过服务器当前日期 2026-12-13",
+                suggestion: "检查本机系统时间及原始统计记录。",
+              }),
+              {
+                status: 422,
+                headers: {
+                  "content-type": "application/json",
+                  "x-request-id": "req_test_123",
+                },
+              },
+            ),
+        );
+      }
+      return { ok: true };
+    },
+  });
+
+  await c.sync();
+  const failedState = c.state();
+  assert.equal(failedState.pendingUpload, true);
+  assert.equal(failedState.uploadError.httpStatus, 422);
+  assert.equal(failedState.uploadError.serverCode, "DATE_OUT_OF_RANGE");
+  assert.equal(failedState.uploadError.requestId, "req_test_123");
+  assert.equal(failedState.uploadError.client, "zcode");
+  assert.equal(failedState.uploadError.clientLabel, "ZCode");
+  assert.equal(failedState.uploadError.date, "2026-12-14");
+  assert.equal(failedState.uploadError.field, "date");
+  assert.equal(failedState.uploadError.batch.rows, 1);
+
+  shouldFail = false;
+  await c.sync();
+  assert.equal(c.state().pendingUpload, false);
+  assert.equal(c.state().uploadError, null);
 });
