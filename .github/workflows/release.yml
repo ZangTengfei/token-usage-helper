@@ -31,6 +31,9 @@ jobs:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.AUTO_RELEASE != 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # RELEASE_BOT_TOKEN can push past main's protection, so it lives in this environment, which only
+    # main may use: a workflow pushed on any other branch cannot read it.
+    environment: desktop-release
     outputs:
       # Empty when there is nothing to release; the jobs below are then skipped.
       version: ${{ steps.plan.outputs.version }}
@@ -58,7 +61,7 @@ jobs:
           HAS_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
         run: |
           if [ "$HAS_TOKEN" != true ]; then
-            echo "::error::未配置仓库密钥 RELEASE_BOT_TOKEN，无法向 main 提交升版。也可以手动合并 npm run version:set -- $VERSION 的提交。"
+            echo "::error::desktop-release 环境未配置密钥 RELEASE_BOT_TOKEN，无法向 main 提交升版。也可以手动合并 npm run version:set -- $VERSION 的提交。"
             exit 1
           fi
           npm run version:set -- "$VERSION"

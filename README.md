@@ -57,7 +57,7 @@ npm run build
 
 配置：
 
-- 仓库密钥 `RELEASE_BOT_TOKEN`：流程用它向受保护的 `main` 提交升版。使用仓库管理员名下、只授权本仓库、带 Contents 读写权限的 fine-grained PAT。未配置时，需要升版的运行会失败并提示手动合并升版提交。
+- 环境 `desktop-release` 的密钥 `RELEASE_BOT_TOKEN`：流程用它向受保护的 `main` 提交升版。使用仓库管理员名下、只授权本仓库、带 Contents 读写权限的 fine-grained PAT。它能绕过 `main` 的分支保护，所以放在只允许 `main` 使用的环境里，不要设成仓库密钥，否则有写权限的人在任意分支加一个工作流就能读到。未配置时，需要升版的运行会失败并提示手动合并升版提交。
 - 签名密钥、对象存储和后台账号供环境 `desktop-release` 的任务使用，这个环境只允许 `main` 分支运行，不设审批人。
 
 本地也可运行 `npm run version:set -- 0.5.20` 后执行 `npm run desktop:release -- --version 0.5.20 [--upload | --publish] --notes-file notes.txt`，凭证从 `.env.local` 读取。`--publish` 成功后会推送 `v0.5.20` 的 tag，告诉发布流程这个版本已经发过；本地只发布了当前系统的平台，其他平台不会再由流程补发。应用内更新地址和签名公钥写在 `tauri.conf.json`，更换会导致已安装的客户端无法自动更新。
