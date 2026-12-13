@@ -1,4 +1,4 @@
-import { CLIENTS } from "./source-catalog.mjs";
+import { CLIENTS, UPLOAD_CLIENTS } from "./source-catalog.mjs";
 export { CLIENTS };
 export const FIELDS = [
   "input",
@@ -7,6 +7,24 @@ export const FIELDS = [
   "cache_write",
   "reasoning",
 ];
+/// 上传载荷：去掉小时数据与新增来源，避免服务端整包拒绝；本机快照不受影响。
+export function uploadPayload(snapshot) {
+  const { hours: _hours, ...rest } = snapshot;
+  const rows = rest.rows.filter((row) => UPLOAD_CLIENTS.includes(row.client));
+  const omitted = Object.keys(CLIENTS).filter(
+    (id) =>
+      !UPLOAD_CLIENTS.includes(id) &&
+      rest.rows.some((row) => row.client === id),
+  );
+  return { payload: { ...rest, rows }, omitted };
+}
+/// 提示文案里的来源列表：最多点名 3 个，其余折叠为数量。
+export function sourceNote(ids) {
+  const names = ids.slice(0, 3).map((id) => CLIENTS[id]);
+  return ids.length > 3
+    ? `${names.join("、")} 等 ${ids.length} 个来源`
+    : names.join("、");
+}
 export const HOUR_RE = /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):00$/;
 export function todayISO(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {

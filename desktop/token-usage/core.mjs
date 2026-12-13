@@ -2,9 +2,11 @@ import { DEFAULT_CLIENTS } from "./renderer/source-catalog.mjs";
 import { safeAvatarUrl } from "./renderer/profile.mjs";
 import {
   CLIENTS,
+  sourceNote,
   todayISO,
   shiftDate,
   normalizeLocalSnapshot,
+  uploadPayload,
 } from "./renderer/analytics.mjs";
 import { randomBytes, createHash } from "node:crypto";
 export const DEFAULT_SITE = "https://changzhouai.club";
@@ -400,13 +402,20 @@ export class UsageController {
         return;
       }
       this.stage = "uploading";
+      // 社区榜单只识别已登记来源；新增来源留在本机，避免整包被服务端拒绝。
+      const { payload, omitted } = uploadPayload(snapshot);
+      if (!payload.rows.length) {
+        this.settings.pendingUpload = false;
+        this.message = `本机统计已更新；${sourceNote(omitted)} 暂无社区榜单，未上传。`;
+        await this.persist();
+        return;
+      }
       this.message = "本机统计已保存，正在上传社区…";
       this.emit();
-      const { hours: _hours, ...uploadSnapshot } = snapshot;
       const result = await this.api(
         this.settings.site,
         "/api/token-usage/sync",
-        uploadSnapshot,
+        payload,
         token,
       );
       if (result.ok !== true)
@@ -415,7 +424,9 @@ export class UsageController {
       this.settings.lastSyncedAt = new Date().toISOString();
       this.settings.pendingUpload = false;
       this.stage = "saving-upload";
-      this.message = "读取与上传均已完成。";
+      this.message = omitted.length
+        ? `读取与上传均已完成。${sourceNote(omitted)} 暂无社区榜单，仅在本机统计。`
+        : "读取与上传均已完成。";
       await this.persist();
     } catch (e) {
       if (generation === this.generation) {

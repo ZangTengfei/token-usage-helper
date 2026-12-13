@@ -5,3 +5,7 @@ pub const CLIENTS: [&str; 30] = ["codex","claude","opencode","gemini","kimi","qw
 pub const DEFAULT_CLIENTS: &[&str] = &["codex","claude","opencode"];
 #[rustfmt::skip]
 pub const LOCAL_CLIENTS: &[&str] = &["zcode","teleagent","qoder","kiro","penguin","stepcode","minimax","raccoon"];
+#[rustfmt::skip]
+pub const UPLOAD_CLIENTS: &[&str] = &["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","antigravity","cursor"];
+#[rustfmt::skip]
+pub const CLIENT_LABELS: &[(&str, &str)] = &[("codex","Codex"),("claude","Claude Code"),("opencode","OpenCode"),("gemini","Gemini CLI"),("kimi","Kimi CLI"),("qwen","Qwen CLI"),("openclaw","OpenClaw"),("dsh","DeepSeek Harness"),("cline","Cline"),("roocode","Roo Code"),("kilocode","Kilo"),("copilot","GitHub Copilot CLI"),("hermes","Hermes Agent"),("pi","Pi"),("goose","Goose"),("droid","Droid"),("workbuddy","WorkBuddy"),("zcode","ZCode"),("teleagent","TeleAgent"),("qoder","Qoder / QoderCN"),("kiro","Kiro CLI"),("penguin","PenguinHarness"),("stepcode","StepCode"),("minimax","MiniMax Code"),("raccoon","商汤小浣熊"),("antigravity","Antigravity"),("muse","Muse Code"),("commandcode","Command Code"),("mimocode","MiMo Code"),("cursor","Cursor")];

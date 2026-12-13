@@ -339,3 +339,74 @@ test("sync keeps local hours while omitting hours from /api/token-usage/sync pay
   assert.equal(Object.hasOwn(uploaded, "hours"), false);
   assert.equal(uploaded.rows.length, 1);
 });
+test("sync uploads only community-supported sources and keeps new sources local", async () => {
+  let uploaded;
+  const today = new Date().toISOString().slice(0, 10);
+  const mixed = {
+    version: 1,
+    collector: "club-usage@1",
+    captured_at: new Date().toISOString(),
+    rows: [
+      { ...snapshot.rows[0], date: today },
+      {
+        ...snapshot.rows[0],
+        date: today,
+        client: "penguin",
+        model: "penguin-model",
+      },
+    ],
+  };
+  const { c } = fixture({
+    settings: {
+      token: "tok",
+      enabled: true,
+      sources: { codex: true, claude: true, opencode: true, penguin: true },
+    },
+    collect: async () => mixed,
+    api: async (_site, path, body) => {
+      if (path === "/api/token-usage/sync") uploaded = body;
+      return { ok: true };
+    },
+  });
+  await c.sync();
+  assert.equal(uploaded.rows.length, 1);
+  assert.equal(uploaded.rows[0].client, "codex");
+  // 本机快照仍保留新增来源，供总览与报表使用。
+  assert.equal(c.state().snapshot.rows.length, 2);
+  assert.match(c.state().message, /PenguinHarness/);
+  assert.equal(c.state().pendingUpload, false);
+});
+test("sync skips upload when every recorded source is not yet shared", async () => {
+  let uploads = 0;
+  const today = new Date().toISOString().slice(0, 10);
+  const only = {
+    version: 1,
+    collector: "club-usage@1",
+    captured_at: new Date().toISOString(),
+    rows: [
+      {
+        ...snapshot.rows[0],
+        date: today,
+        client: "penguin",
+        model: "penguin-model",
+      },
+    ],
+  };
+  const { c } = fixture({
+    settings: {
+      token: "tok",
+      enabled: true,
+      sources: { codex: true, claude: true, opencode: true, penguin: true },
+    },
+    collect: async () => only,
+    api: async (_site, path) => {
+      if (path === "/api/token-usage/sync") uploads++;
+      return { ok: true };
+    },
+  });
+  await c.sync();
+  assert.equal(uploads, 0);
+  assert.equal(c.state().pendingUpload, false);
+  assert.match(c.state().message, /暂无社区榜单/);
+  assert.equal(c.state().snapshot.rows.length, 1);
+});

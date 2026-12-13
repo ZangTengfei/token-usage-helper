@@ -51,6 +51,19 @@ pub struct ApiError {
 fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
+/// 上传提示里列出留在本机的来源：最多点名 3 个，其余折叠为数量。
+fn omitted_note(clients: &[&str]) -> String {
+    let names: Vec<&str> = clients
+        .iter()
+        .take(3)
+        .map(|id| model::client_label(id))
+        .collect();
+    if clients.len() > 3 {
+        format!("{} 等 {} 个来源", names.join("、"), clients.len())
+    } else {
+        names.join("、")
+    }
+}
 fn secret() -> String {
     let mut data = [0u8; 32];
     OsRng.fill_bytes(&mut data);
@@ -597,10 +610,22 @@ impl Store {
         self.busy(true, "uploading");
         self.message("本机统计已保存，正在上传社区…");
         self.emit(app);
+        // 社区榜单只识别已登记来源；新增来源留在本机，避免整包被服务端拒绝。
+        let upload = snapshot.for_upload();
+        let omitted = snapshot.upload_omitted_clients();
+        if upload.rows.is_empty() {
+            self.inner.lock().unwrap().settings.pending_upload = false;
+            self.save()?;
+            self.message(format!(
+                "本机统计已保存；{} 暂无社区榜单，未上传。",
+                omitted_note(&omitted)
+            ));
+            return Ok(());
+        }
         match self
             .request(
                 "/api/token-usage/sync",
-                Some(serde_json::to_value(snapshot.for_upload()).map_err(|_| "统计格式无效。")?),
+                Some(serde_json::to_value(&upload).map_err(|_| "统计格式无效。")?),
                 token.as_deref(),
                 reqwest::Method::POST,
             )
@@ -613,7 +638,14 @@ impl Store {
                 drop(d);
                 self.save()
                     .map_err(|_| "社区已接收统计，但本机上传状态未保存。")?;
-                self.message("读取与上传均已完成。");
+                self.message(if omitted.is_empty() {
+                    "读取与上传均已完成。".to_string()
+                } else {
+                    format!(
+                        "读取与上传均已完成。{} 暂无社区榜单，仅在本机统计。",
+                        omitted_note(&omitted)
+                    )
+                });
                 Ok(())
             }
             Ok(_) => Err("本机统计已保存，社区尚未确认接收，请稍后重试。".into()),

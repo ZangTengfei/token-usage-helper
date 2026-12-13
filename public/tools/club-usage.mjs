@@ -49,6 +49,8 @@ export const SUPPORTED_CLIENTS = ["codex","claude","opencode","gemini","kimi","q
 export const DEFAULT_CLIENTS = ["codex","claude","opencode"];
 // prettier-ignore
 const LOCAL_CLIENTS = ["zcode","teleagent","qoder","kiro","penguin","stepcode","minimax","raccoon"];
+// prettier-ignore
+export const UPLOAD_CLIENTS = ["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","antigravity","cursor"];
 // END GENERATED USAGE SOURCES
 const allowedClients = new Set(SUPPORTED_CLIENTS);
 const antigravityClients = ["antigravity", "antigravity-cli", "antigravity-extension"];
@@ -1538,8 +1540,24 @@ export async function collect(
     await rm(directory, { recursive: true, force: true });
   }
 }
+// 上传只带社区榜单已支持的来源（sources.json `upload: true`）；
+// 新增来源与小时数据仅在本机使用，避免服务端整包拒绝。
+export function uploadPayload(snapshot) {
+  const { hours: _hours, ...rest } = snapshot;
+  const rows = rest.rows.filter((row) => UPLOAD_CLIENTS.includes(row.client));
+  const omitted = SUPPORTED_CLIENTS.filter(
+    (id) =>
+      !UPLOAD_CLIENTS.includes(id) &&
+      rest.rows.some((row) => row.client === id),
+  );
+  return { payload: { ...rest, rows }, omitted };
+}
 export async function upload(cfg, snapshot, fetchImpl = fetch) {
-  const { hours: _hours, ...uploadSnapshot } = snapshot;
+  const { payload, omitted } = uploadPayload(snapshot);
+  if (!payload.rows.length)
+    throw new Error(
+      `当前记录的来源（${omitted.join("、")}）暂无社区榜单支持，未上传；本机统计已保留。`,
+    );
   const response = await fetchImpl(
     `${validateSite(cfg.site)}/api/token-usage/sync`,
     {
@@ -1550,7 +1568,7 @@ export async function upload(cfg, snapshot, fetchImpl = fetch) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${cfg.token}`,
       },
-      body: JSON.stringify(uploadSnapshot),
+      body: JSON.stringify(payload),
     },
   );
   let data;
@@ -1562,7 +1580,7 @@ export async function upload(cfg, snapshot, fetchImpl = fetch) {
   if (!response.ok)
     throw new Error(data.message || `上传失败（HTTP ${response.status}）。`);
   if (data.ok !== true) throw new Error("网站没有确认同步成功，请稍后重试。");
-  return data;
+  return { ...data, omitted, uploaded: payload.rows.length };
 }
 async function sync() {
   const cfg = await config();
@@ -1574,8 +1592,12 @@ async function sync() {
     );
   const result = await upload(cfg, snapshot);
   console.log(
-    `${new Date().toLocaleString("zh-CN")} ${result.unchanged ? "快照已存在" : "同步成功"} · ${snapshot.rows.length} 条统计 · ${cfg.site}/token-usage`,
+    `${new Date().toLocaleString("zh-CN")} ${result.unchanged ? "快照已存在" : "同步成功"} · ${result.uploaded} 条统计 · ${cfg.site}/token-usage`,
   );
+  if (result.omitted?.length)
+    console.log(
+      `另有 ${result.omitted.length} 个来源（${result.omitted.join("、")}）暂无社区榜单，仅在本机统计。`,
+    );
 }
 async function main() {
   const [command = "help", ...args] = process.argv.slice(2);

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::source_catalog::CLIENTS;
-use crate::source_catalog::DEFAULT_CLIENTS;
+use crate::source_catalog::{CLIENT_LABELS, DEFAULT_CLIENTS, UPLOAD_CLIENTS};
 pub const SITE: &str = "https://changzhouai.club";
 pub fn now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -123,10 +123,26 @@ impl Snapshot {
                 .is_some_and(|d| d >= window_start.as_str() && d <= window_end.as_str())
         });
     }
+    /// 上传快照只带社区榜单已支持的来源（sources.json `upload: true`）：
+    /// 小时数据与新增来源仍完整保留在本机，不影响总览与报表。
     pub fn for_upload(&self) -> Self {
         let mut upload = self.clone();
         upload.hours.clear();
         upload
+            .rows
+            .retain(|row| UPLOAD_CLIENTS.contains(&row.client.as_str()));
+        upload
+    }
+
+    /// 被剥离出上传快照的来源（社区榜单尚未支持），按来源清单顺序去重。
+    pub fn upload_omitted_clients(&self) -> Vec<&'static str> {
+        CLIENTS
+            .iter()
+            .filter(|id| {
+                !UPLOAD_CLIENTS.contains(id) && self.rows.iter().any(|row| &row.client == *id)
+            })
+            .copied()
+            .collect()
     }
     pub fn validate(&self) -> Result<(), String> {
         let mut keys = BTreeSet::new();
@@ -329,6 +345,15 @@ pub fn normalize_graph(graph: Value) -> Result<Snapshot, String> {
     Ok(snapshot)
 }
 
+/// 来源的中文展示名，供上传提示使用；未知来源原样返回 id。
+pub fn client_label(id: &str) -> &str {
+    CLIENT_LABELS
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, label)| *label)
+        .unwrap_or(id)
+}
+
 pub fn validate_site(value: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(value).map_err(|_| "社区地址无效。")?;
     let local = ["127.0.0.1", "localhost", "[::1]"].contains(&url.host_str().unwrap_or(""));
@@ -504,6 +529,30 @@ mod tests {
             1,
         )]);
         assert!(stale.validate().is_err());
+    }
+    #[test]
+    fn for_upload_keeps_only_sources_supported_by_community() {
+        let mut s = normalize_graph(graph("codex")).unwrap();
+        let mut penguin = s.rows[0].clone();
+        penguin.client = "penguin".into();
+        penguin.model = "penguin-model".into();
+        s.rows.push(penguin);
+        assert!(s.validate().is_ok());
+        let upload = s.for_upload();
+        assert_eq!(upload.rows.len(), 1);
+        assert_eq!(upload.rows[0].client, "codex");
+        // 本机快照完整保留新增来源，供总览与报表使用。
+        assert_eq!(s.rows.len(), 2);
+        assert_eq!(s.upload_omitted_clients(), vec!["penguin"]);
+    }
+    #[test]
+    fn upload_is_empty_when_every_source_is_not_yet_shared() {
+        let s = normalize_graph(graph("penguin")).unwrap();
+        assert!(s.for_upload().rows.is_empty());
+        assert_eq!(s.upload_omitted_clients(), vec!["penguin"]);
+        assert_eq!(client_label("penguin"), "PenguinHarness");
+        assert_eq!(client_label("codex"), "Codex");
+        assert_eq!(client_label("unknown"), "unknown");
     }
     fn graph(client: &str) -> Value {
         json!({"meta":{"version":"4.23.1"},"contributions":[{"date":today().to_string(),"clients":[{"client":client,"modelId":"model","tokens":{"input":100,"output":30,"cacheRead":20,"cacheWrite":0,"reasoning":5},"prompt":"PRIVATE"}]}]})
