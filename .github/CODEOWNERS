@@ -1,3 +1,7 @@
+# 其余代码默认由维护者和协作者共同审核。
+# CODEOWNERS 按最后匹配的规则生效，所以默认规则必须放在最前面。
+* @ZangTengfei @mewsmart @JackGao9103 @shupivot
+
 # 发布流程、签名配置和更新地址只由维护者审核。
 /.github/ @ZangTengfei
 /scripts/ @ZangTengfei
