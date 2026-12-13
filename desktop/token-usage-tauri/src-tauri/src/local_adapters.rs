@@ -736,9 +736,10 @@ fn walk(
                 if r["isSidechain"] == true && message["id"].is_null() && r["uuid"].is_null() {
                     continue;
                 }
+                // Keyed per message, not per turn: one turn can hold several billed
+                // model calls (tool loops), and keying by turn_id would keep only one.
                 let id = r
-                    .get("turn_id")
-                    .or_else(|| r.get("message_id"))
+                    .get("message_id")
                     .or_else(|| message.get("id"))
                     .or_else(|| r.get("uuid"))
                     .or_else(|| r.get("id"))
@@ -1851,6 +1852,17 @@ mod tests {
                 "usage": {"input": 3000, "output": 200, "cacheRead": 1000, "cacheWrite": 50, "totalTokens": 4250}
             }
         });
+        // A second billed call in the same turn (tool loop) must count on its own.
+        let v2_same_turn = json!({
+            "message_id": "msg-v2-2",
+            "turn_id": "t1",
+            "message": {
+                "role": "assistant",
+                "model": "MiniMax-M3.1-Flash",
+                "timestamp": ms,
+                "usage": {"input": 500, "output": 50, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 550}
+            }
+        });
         let v2_zero = json!({
             "message_id": "msg-v2-zero",
             "turn_id": "t2",
@@ -1863,7 +1875,7 @@ mod tests {
         });
         fs::write(
             session_dir.join("messages.jsonl"),
-            format!("{}\n{}\n{}\n", v2_msg, v2_msg, v2_zero),
+            format!("{}\n{}\n{}\n{}\n", v2_msg, v2_msg, v2_same_turn, v2_zero),
         )
         .unwrap();
         fs::write(
@@ -1888,8 +1900,8 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].client, "minimax");
         assert_eq!(rows[0].model, "MiniMax-M3.1-Flash");
-        assert_eq!(rows[0].input, 3000);
-        assert_eq!(rows[0].output, 200);
+        assert_eq!(rows[0].input, 3500);
+        assert_eq!(rows[0].output, 250);
         assert_eq!(rows[0].cache_read, 1000);
         assert_eq!(rows[0].cache_write, 50);
         assert_eq!(rows[0].unavailable, vec!["reasoning"]);

@@ -645,6 +645,17 @@ test("MiniMax Code respects MINIMAX_HOME, combines v1 sqlite.db and v2 messages.
       usage: { input: 3000, output: 200, cacheRead: 1000, cacheWrite: 50, totalTokens: 4250 },
     },
   };
+  // A second billed call in the same turn (tool loop) must count on its own.
+  const v2SameTurn = {
+    message_id: "msg-v2-2",
+    turn_id: "t1",
+    message: {
+      role: "assistant",
+      model: "MiniMax-M3.1-Flash",
+      timestamp: ms,
+      usage: { input: 500, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 550 },
+    },
+  };
   const v2Zero = {
     message_id: "msg-v2-zero",
     turn_id: "t2",
@@ -657,7 +668,7 @@ test("MiniMax Code respects MINIMAX_HOME, combines v1 sqlite.db and v2 messages.
   };
   await writeFile(
     join(sessionDir, "messages.jsonl"),
-    [v2Msg, v2Msg, v2Zero].map((l) => JSON.stringify(l)).join("\n") + "\n",
+    [v2Msg, v2Msg, v2SameTurn, v2Zero].map((l) => JSON.stringify(l)).join("\n") + "\n",
   );
   // Non-messages.jsonl files must be ignored
   await writeFile(
@@ -690,8 +701,8 @@ test("MiniMax Code respects MINIMAX_HOME, combines v1 sqlite.db and v2 messages.
       date: day,
       client: "minimax",
       model: "MiniMax-M3.1-Flash",
-      input: 3000,
-      output: 200,
+      input: 3500,
+      output: 250,
       cache_read: 1000,
       cache_write: 50,
       reasoning: 0,

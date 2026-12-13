@@ -816,7 +816,8 @@ export async function collectLocalSources(
                       : client === "minimax"
                         ? "minimax"
                         : "zcode",
-                r.turn_id || r.message_id || message.id || r.uuid || r.id || `turn:${callIndex}`,
+                // 按消息而非按轮次去重：一轮可能包含多次计费调用（工具循环），按 turn_id 会只留下一次。
+                r.message_id || message.id || r.uuid || r.id || `turn:${callIndex}`,
                 session,
                 r.timestamp || message.timestamp,
                 model,
