@@ -371,6 +371,8 @@ pub struct Settings {
     pub pending_upload: bool,
     pub sources_changed: bool,
     pub source_status: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hours: Vec<HourRow>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -386,6 +388,7 @@ impl Default for Settings {
             pending_upload: false,
             sources_changed: false,
             source_status: json!({}),
+            hours: Vec::new(),
         }
     }
 }

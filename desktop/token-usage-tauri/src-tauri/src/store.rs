@@ -133,7 +133,11 @@ impl Store {
         if !settings.sources.values().any(|v| *v) {
             settings.sources = model::defaults();
         }
+        let stale_hours = std::mem::take(&mut settings.hours);
         if let Some(s) = settings.snapshot.as_mut() {
+            if s.hours.is_empty() && !stale_hours.is_empty() {
+                s.hours = stale_hours;
+            }
             s.rows
                 .retain(|r| r.date >= model::first() && r.date <= model::today().to_string());
             s.prune_stale_hours();
@@ -216,8 +220,16 @@ impl Store {
         Ok(store)
     }
     pub fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&self.inner.lock().unwrap().settings)
-            .map_err(|_| "无法保存本机统计。")?;
+        let mut settings = self.inner.lock().unwrap().settings.clone();
+        // Store hours at top-level settings.hours instead of inside snapshot so
+        // older app versions (where Snapshot has deny_unknown_fields) can still
+        // load settings.json without discarding the user's snapshot.
+        settings.hours = settings
+            .snapshot
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.hours))
+            .unwrap_or_default();
+        let bytes = serde_json::to_vec(&settings).map_err(|_| "无法保存本机统计。")?;
         let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())
             .map_err(|_| "无法创建配置临时文件。")?;
         use std::io::Write;
