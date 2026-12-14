@@ -307,6 +307,31 @@ test("request surfaces underlying cause details and supports custom fetchImpl", 
   );
   assert.deepEqual(ok, { ok: true });
 });
+test("request reads errors[0] even when details is present, matching the Rust parser", async () => {
+  await assert.rejects(
+    () =>
+      request(
+        "https://changzhouai.club",
+        "/api/token-usage/sync",
+        { ok: true },
+        "tok",
+        "POST",
+        async () =>
+          new Response(
+            JSON.stringify({
+              details: { message: "x" },
+              errors: [{ client: "zcode", field: "date" }],
+              clients: [" zcode "],
+            }),
+            { status: 422, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    (err) =>
+      err.client === "zcode" &&
+      err.field === "date" &&
+      JSON.stringify(err.clients) === JSON.stringify(["zcode"]),
+  );
+});
 test("sync keeps local hours while omitting hours from /api/token-usage/sync payload", async () => {
   let uploaded;
   const today = new Date().toISOString().slice(0, 10);
@@ -377,8 +402,10 @@ test("sync uploads only community-supported sources and keeps new sources local"
   assert.match(c.state().message, /PenguinHarness/);
   assert.equal(c.state().pendingUpload, false);
 });
-test("sync skips upload when every recorded source is not yet shared", async () => {
+test("sync uploads an empty snapshot when every recorded source is not yet shared", async () => {
+  // 服务端按设备整份替换；空快照用于清掉此前上传、现已不再记录的来源。
   let uploads = 0;
+  let uploaded;
   const today = new Date().toISOString().slice(0, 10);
   const only = {
     version: 1,
@@ -400,13 +427,17 @@ test("sync skips upload when every recorded source is not yet shared", async () 
       sources: { codex: true, claude: true, opencode: true, penguin: true },
     },
     collect: async () => only,
-    api: async (_site, path) => {
-      if (path === "/api/token-usage/sync") uploads++;
+    api: async (_site, path, body) => {
+      if (path === "/api/token-usage/sync") {
+        uploads++;
+        uploaded = body;
+      }
       return { ok: true };
     },
   });
   await c.sync();
-  assert.equal(uploads, 0);
+  assert.equal(uploads, 1);
+  assert.deepEqual(uploaded.rows, []);
   assert.equal(c.state().pendingUpload, false);
   assert.match(c.state().message, /暂无社区榜单/);
   assert.equal(c.state().snapshot.rows.length, 1);

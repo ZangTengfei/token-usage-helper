@@ -209,6 +209,26 @@ fn build_upload_error(e: &ApiError, upload: &model::Snapshot) -> Value {
     })
 }
 
+fn build_read_error(issue: &model::ValidationIssue) -> Value {
+    json!({
+        "title": "本机读取校验失败",
+        "client": issue.client,
+        "clientLabel": issue.client.as_deref().map(model::client_label),
+        "clients": issue.client.iter().collect::<Vec<_>>(),
+        "date": issue.date,
+        "field": issue.field,
+        "reason": issue.reason,
+        "suggestion": issue.suggestion,
+        "httpStatus": Value::Null,
+        "serverCode": "CLIENT_VALIDATION",
+        "requestId": Value::Null,
+        "batch": Value::Null,
+        "stage": "reading",
+        "occurredAt": model::now(),
+        "rawMessage": issue.summary(),
+    })
+}
+
 impl Store {
     pub fn new(app: &AppHandle) -> Result<Self, String> {
         let home = app.path().home_dir().map_err(|_| "无法定位用户目录。")?;
@@ -730,6 +750,12 @@ impl Store {
                 return Err(e);
             }
         };
+        // 在这里校验而不是在 collector 内部，才能把出错的来源、日期和字段交给诊断卡片。
+        if let Err(issue) = snapshot.validate_detailed() {
+            self.inner.lock().unwrap().upload_error = Some(build_read_error(&issue));
+            let _ = self.save();
+            return Err(issue.summary());
+        }
         if clients.iter().any(|c| c == "cursor") {
             crate::cursor_csv::restore(&self.path.with_file_name("cursor.sqlite3"), &mut snapshot)?;
         }
@@ -763,18 +789,7 @@ impl Store {
         // 社区榜单只识别已登记来源；新增来源留在本机，避免整包被服务端拒绝。
         let upload = snapshot.for_upload();
         let omitted = snapshot.upload_omitted_clients();
-        if upload.rows.is_empty() {
-            let mut d = self.inner.lock().unwrap();
-            d.settings.pending_upload = false;
-            d.upload_error = None;
-            drop(d);
-            self.save()?;
-            self.message(format!(
-                "本机统计已保存；{} 暂无社区榜单，未上传。",
-                omitted_note(&omitted)
-            ));
-            return Ok(());
-        }
+        // 即使过滤后没有可上传的记录也照常提交：服务端按设备整份替换，空快照才能清掉此前上传的数据。
         match self
             .request(
                 "/api/token-usage/sync",

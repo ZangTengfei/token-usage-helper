@@ -1553,11 +1553,8 @@ export function uploadPayload(snapshot) {
   return { payload: { ...rest, rows }, omitted };
 }
 export async function upload(cfg, snapshot, fetchImpl = fetch) {
+  // 即使过滤后没有可上传的记录也照常提交：服务端按设备整份替换，空快照才能清掉此前上传的数据。
   const { payload, omitted } = uploadPayload(snapshot);
-  if (!payload.rows.length)
-    throw new Error(
-      `当前记录的来源（${omitted.join("、")}）暂无社区榜单支持，未上传；本机统计已保留。`,
-    );
   const response = await fetchImpl(
     `${validateSite(cfg.site)}/api/token-usage/sync`,
     {

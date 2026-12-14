@@ -114,9 +114,11 @@ export async function request(
     });
   }
   if (!response.ok) {
-    const detail = data?.details || data?.detail || data?.errors?.[0] || {};
+    // 与 Rust parse_api_error 保持一致：依次查找顶层、details/detail 与 errors[0]。
+    const detail = data?.details || data?.detail || {};
+    const firstError = Array.isArray(data?.errors) ? data.errors[0] : null;
     const pick = (...keys) => {
-      for (const src of [data, detail]) {
+      for (const src of [data, detail, firstError]) {
         for (const k of keys) {
           if (typeof src?.[k] === "string" && src[k].trim())
             return src[k].trim().slice(0, 300);
@@ -132,7 +134,9 @@ export async function request(
         : Array.isArray(data?.sources)
           ? data.sources
           : [];
-    const clients = rawClients.filter((s) => typeof s === "string" && s.trim());
+    const clients = rawClients
+      .filter((s) => typeof s === "string" && s.trim())
+      .map((s) => s.trim());
     if (client && !clients.includes(client)) clients.unshift(client);
     throw Object.assign(
       new Error(pick("message", "error_description", "errorMessage") || "暂时无法连接社区，请稍后重试。"),
@@ -459,13 +463,7 @@ export class UsageController {
       // 社区榜单只识别已登记来源；新增来源留在本机，避免整包被服务端拒绝。
       const { payload, omitted } = uploadPayload(snapshot);
       uploadPayloadRef = payload;
-      if (!payload.rows.length) {
-        this.settings.pendingUpload = false;
-        this.uploadError = null;
-        this.message = `本机统计已更新；${sourceNote(omitted)} 暂无社区榜单，未上传。`;
-        await this.persist();
-        return;
-      }
+      // 即使过滤后没有可上传的记录也照常提交：服务端按设备整份替换，空快照才能清掉此前上传的数据。
       this.message = "本机统计已保存，正在上传社区…";
       this.emit();
       const result = await this.api(

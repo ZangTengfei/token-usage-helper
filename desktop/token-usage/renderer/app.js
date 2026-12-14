@@ -598,7 +598,7 @@ function sanitizeDiagnosticText(text) {
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [已脱敏]")
     .replace(/\/Users\/[^/\s]+/g, "/Users/[用户]")
     .replace(/\/home\/[^/\s]+/g, "/home/[用户]")
-    .replace(/[A-Za-z]:\\Users\\[^\\\s]+/g, "C:\\Users\\[用户]");
+    .replace(/([A-Za-z]):\\Users\\[^\\\s]+/g, "$1:\\Users\\[用户]");
 }
 
 function formatBatchSummary(batch) {
@@ -645,6 +645,16 @@ function appendDefinition(dl, label, value) {
   const dt = element("dt", label);
   const dd = element("dd", value);
   dl.append(dt, dd);
+}
+
+// 诊断卡片出现时那条失败提示与卡片内容重复，只隐藏这一条；之后其他操作的提示照常显示。
+let uploadErrorMessage = { at: null, message: null };
+function duplicatesUploadError(state) {
+  const err = state.uploadError;
+  if (!err) return false;
+  if (!state.busy && uploadErrorMessage.at !== err.occurredAt)
+    uploadErrorMessage = { at: err.occurredAt, message: state.message };
+  return uploadErrorMessage.at === err.occurredAt && state.message === uploadErrorMessage.message;
 }
 
 function renderUploadError(state) {
@@ -710,9 +720,9 @@ function render(state) {
     : state.linked
       ? "读取并同步"
       : "读取本机记录";
-  const hasUploadError = renderUploadError(state);
+  renderUploadError(state);
   $("message").hidden =
-    hasUploadError ||
+    duplicatesUploadError(state) ||
     !state.message ||
     (view === "sources" &&
       state.sourcesChanged &&
@@ -776,8 +786,10 @@ function render(state) {
       toggle.checked =
         state.sources?.[id] ?? DEFAULT_CLIENTS.includes(id);
     toggle.disabled = state.busy;
-    const isUploadAnomaly = uploadErrClients.has(id);
-    const isReadAnomaly = status?.state === "error";
+    // 读取阶段的本机校验失败也记在 uploadError 中，按阶段区分徽标。
+    const erroredHere = uploadErrClients.has(id);
+    const isUploadAnomaly = erroredHere && uploadErr.stage === "uploading";
+    const isReadAnomaly = status?.state === "error" || (erroredHere && !isUploadAnomaly);
     if (isUploadAnomaly) {
       badge.hidden = false;
       badge.textContent = "上传异常";
