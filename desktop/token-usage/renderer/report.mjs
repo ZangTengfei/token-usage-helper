@@ -1,7 +1,7 @@
 // 用量报表页。版式与环形图几何迁移自 Agent2API 的报表实现：
 // 手写 SVG、零图表库，满足 CSP script-src 'self'。
 // 纯函数（donutSlicePath/colorMap）可被 node --test 直接导入；DOM 绑定集中在 initReportControls。
-import { CLIENTS, FIELDS, todayISO, reportSummary, hourlyReport, heatCells, dashboard } from "./analytics.mjs";
+import { CLIENTS, FIELDS, todayISO, shiftDate, reportPeriod, reportSummary, reportTrend, hourlyReport, heatCells, dashboard } from "./analytics.mjs";
 import { dailyChart } from "./trends.mjs";
 import { enhanceSelect } from "./select.mjs";
 
@@ -144,7 +144,8 @@ function donut(
   } = {},
 ) {
   host.replaceChildren();
-  const legendRows = (rows || []).filter((r) => r.tokens > 0);
+  const ranked = rows.filter((r) => r.tokens > 0);
+  const legendRows = state.limit ? ranked.slice(0, state.limit) : ranked;
   const { slices, total } = donutSlices(rows, threshold);
   if (!legendRows.length) {
     host.append(element("p", empty, "empty"));
@@ -159,7 +160,7 @@ function donut(
     viewBox: `0 0 ${size} ${size}`,
     class: "donut-chart",
     role: "img",
-    "aria-label": `${display(legendRows[0].name)} 等 ${legendRows.length} 项的用量环形图，共 ${exact(total)} Token`,
+    "aria-label": `${display(legendRows[0].name)} 等 ${ranked.length} 项的用量环形图，共 ${exact(total)} Token`,
   });
   chart.append(
     svg("circle", {
@@ -214,6 +215,8 @@ function donut(
         (isActive ? " active" : ""),
     );
     item.type = "button";
+    item.setAttribute("aria-pressed", String(isActive));
+    item.append(element("span", String(legend.childElementCount + 1).padStart(2, "0"), "rank-no"));
     const color = colors.get(row.name) || GRAY;
     const icon = iconFor ? iconFor(row.name, color) : null;
     const name = element("span", display(row.name), "donut-name");
@@ -227,7 +230,14 @@ function donut(
       dot.style.backgroundColor = color;
       item.append(dot);
     }
-    item.append(name, tokens, element("small", percent(share)));
+    const track = element("span", undefined, "rank-track");
+    const fill = element("span");
+    fill.style.width = `${share * 100}%`;
+    fill.style.backgroundColor = color;
+    track.append(fill);
+    item.append(name, tokens, element("small", percent(share)), track);
+    item.onfocus = () => highlight(row.name, row);
+    item.onblur = highlightReset;
     if (clickable)
       item.onclick = () => clickable(isActive ? "" : row.name);
     item.onmouseenter = () => highlight(row.name, row);
@@ -274,6 +284,8 @@ function donut(
 
 const RANGES = [
   ["today", "今日"],
+  ["yesterday", "昨日"],
+  ["month", "本月"],
   ["7", "近 7 天"],
   ["30", "近 30 天"],
   ["90", "近 90 天"],
@@ -285,9 +297,14 @@ const FIELD_LABELS = {
   cache_write: "缓存写入",
   reasoning: "推理",
 };
-const rangeLabel = () => RANGES.find(([key]) => key === state.range)?.[1] || state.range;
+const rangeLabel = () => RANGES.find(([key]) => key === state.range)?.[1] ||
+  `${summary.start.slice(5)} 至 ${summary.end.slice(5)}`;
 
-let state = { client: "all", range: "30", includeCache: true, trendModel: "" };
+const state = {
+  client: "all", range: "30", includeCache: true, trendModel: "",
+  dimension: "model", shape: "bar", metric: "total", limit: 0, threshold: 0.01,
+  showTokens: true, showCache: true,
+};
 let latest = null;
 let signature = "";
 let summary = null;
@@ -311,92 +328,79 @@ function toolMiniIcon(id, color) {
   img.width = 16;
   img.height = 16;
   img.decoding = "async";
-  img.onerror = () => wrap.remove();
+  img.onerror = () => img.remove();
   wrap.append(img);
   return wrap;
 }
 
 function renderCards(current) {
-  const empty = !current.snapshot;
-  const lastActive = [...summary.days]
-    .reverse()
-    .find((d) => d.known && d.total > 0);
-  const peakDay = summary.days.reduce(
-    (best, d) => (d.total > (best?.total || 0) ? d : best),
-    null,
-  );
-  $("report-total").textContent = empty ? "—" : format(summary.total);
-  $("report-total").title = empty ? "" : `${exact(summary.total)} Token`;
-  $("report-total-note").textContent = empty
-    ? "等待本机读取"
-    : `${rangeLabel()}累计`;
-  $("report-daily-avg").textContent = empty ? "—" : format(summary.dailyAvg);
-  $("report-daily-avg-note").textContent = empty
-    ? ""
-    : summary.range === 1
-      ? "当日单日统计"
-      : `按 ${summary.range} 天均摊${peakDay?.total ? ` · 峰值 ${format(peakDay.total)}` : ""}`;
-  $("report-active").textContent = empty
-    ? "—"
-    : `${summary.activeDays} / ${summary.range} 天`;
-  const streakPill = $("report-streak");
-  if (!empty && summary.streak > 0) {
-    streakPill.textContent = `连续 ${summary.streak} 天`;
-    streakPill.hidden = false;
-  } else {
-    streakPill.textContent = "";
-    streakPill.hidden = true;
-  }
-  $("report-streak-note").textContent = empty
-    ? ""
-    : summary.streak
-      ? `最近活跃 ${lastActive.date}`
-      : "暂无连续记录";
-  const top = summary.models[0];
-  const topDot = $("report-top-dot");
-  $("report-top").textContent = empty || !top ? "—" : top.name;
-  $("report-top").title = empty || !top ? "" : top.name;
-  if (!empty && top) {
-    topDot.style.backgroundColor = colors.get(top.name) || GRAY;
-    topDot.hidden = false;
-  } else {
-    topDot.hidden = true;
-  }
-  $("report-top-note").textContent = empty
-    ? ""
-    : top
-      ? `占比 ${percent(top.share)} · ${format(top.tokens)} Token`
-      : "当前范围无用量";
-  const chip = $("report-model-chip");
-  if (state.trendModel) {
-    $("report-model-chip-text").textContent = `模型：${state.trendModel}`;
-    chip.hidden = false;
-  } else {
-    chip.hidden = true;
-  }
+  const empty = !current.snapshot || !summary.recordCount;
+  const { start, end, buckets, total, dailyAvg, days, activeDays, range, models, streak } = summary;
+  const peak = days.reduce((a, b) => b.total > a.total ? b : a);
+  $("report-period").textContent = `${start} 至 ${end} · 北京时间`;
+  const metric = (id, value, note, field) => {
+    const incomplete = summary.unavailable.includes(field);
+    const node = $("report-" + id);
+    node.textContent = empty || (incomplete && !value) ? "—" : format(value);
+    node.title = empty ? "" : `${exact(value)} Token`;
+    $(node.id + "-note").textContent = empty ? (current.snapshot ? "区间内无记录" : "等待读取") : incomplete ? "部分来源未提供" : note;
+  };
+  metric("total", total, `${rangeLabel()}累计`);
+  metric("daily-avg", dailyAvg, `按 ${range} 个自然日`);
+  metric("input", buckets.input, "不含缓存", "input");
+  metric("output", buckets.output, `推理 ${summary.unavailable.includes("reasoning") ? "未完整提供" : format(buckets.reasoning)}`, "output");
+  metric("read", buckets.cache_read, `写入 ${summary.unavailable.includes("cache_write") ? "未完整提供" : format(buckets.cache_write)}`, "cache_read");
+  $("report-active").textContent = empty ? "—" : `${activeDays} / ${range} 天`;
+  $("report-streak").textContent = `连续活跃 ${streak} 天`;
+  $("report-peak").textContent = peak.total ? `单日峰值  ${format(peak.total)} · ${peak.date.slice(5)}` : "暂无用量";
+  const top = models[0];
+  $("report-leading").textContent = top?.tokens ? `主力模型  ${top.name} · ${percent(top.share)}` : "";
 }
 
 function renderDonuts() {
+  const caption = (rows) => {
+    const ranked = rows.filter(r => r.tokens);
+    if (!ranked.length) return "";
+    if (state.limit && ranked.length > state.limit) {
+      const share = ranked.slice(0, state.limit).reduce((sum, r) => sum + r.share, 0);
+      return `前 ${state.limit} 项占 ${percent(share)} · 共 ${ranked.length} 项`;
+    }
+    return `${ranked.length} 项`;
+  };
+  $("report-model-count").textContent = caption(summary.models);
+  $("report-tool-count").textContent = caption(summary.tools);
   donut($("report-model-donut"), summary.models, colors, {
     empty: "当前范围暂无模型用量。",
     clickable: setTrendModel,
     activeName: state.trendModel,
+    threshold: state.threshold,
   });
   donut($("report-tool-donut"), summary.tools, toolColorMap(summary.tools), {
     display: (name) => CLIENTS[name] || name,
     empty: "当前范围暂无工具用量。",
     iconFor: toolMiniIcon,
+    threshold: state.threshold,
+    activeName: state.client,
+    clickable: (id) => {
+      $("report-client").value = id || "all";
+      $("report-client").dispatchEvent(new Event("change"));
+      $("report-controls").scrollIntoView({ block: "start" });
+    },
   });
 }
 
 function renderTable() {
   const body = $("report-models");
   body.replaceChildren();
-  const rows = summary.breakdown;
+  const query = $("report-search").value.trim().toLowerCase();
+  const rows = summary.breakdown.filter(m => m.name.toLowerCase().includes(query));
+  const sort = $("report-sort").value;
+  if (sort === "last") rows.sort((a, b) => b.last.localeCompare(a.last));
+  if (sort === "activeDays") rows.sort((a, b) => b.activeDays - a.activeDays);
   if (!rows.length) {
     const row = element("tr"),
       cell = element("td", "当前范围未发现模型记录。", "empty");
-    cell.colSpan = 5;
+    cell.colSpan = 8;
     row.append(cell);
     body.append(row);
     return;
@@ -433,17 +437,23 @@ function renderTable() {
     shareTrack.append(shareFill);
     shareWrap.append(shareText, shareTrack);
     shareCell.append(shareWrap);
+    const fieldValue = f => m.unavailable.includes(f)
+      ? (m.fields[f] ? format(m.fields[f]) + "*" : "—")
+      : format(m.fields[f]);
     const avg = element("td", format(Math.round(m.tokens / m.activeDays)));
     avg.title = `${exact(m.tokens)} Token / ${m.activeDays} 天有记录`;
     row.append(
       nameCell,
       tokens,
       shareCell,
+      element("td", fieldValue("input")),
+      element("td", fieldValue("output")),
+      element("td", m.activeDays),
       avg,
       element("td", m.last || "—"),
     );
     row.title = FIELDS.map(
-      (f) => `${FIELD_LABELS[f]} ${exact(m.fields[f])}`,
+      (f) => `${FIELD_LABELS[f]} ${m.unavailable.includes(f) ? "未完整提供" : exact(m.fields[f])}`,
     ).join(" · ");
     const toggle = () => setTrendModel(state.trendModel === m.name ? "" : m.name);
     row.onclick = toggle;
@@ -458,23 +468,45 @@ function renderTable() {
 }
 
 function refreshTrend() {
-  $("report-trend-subtitle").textContent = `${state.trendModel || "全部模型"} · ${rangeLabel()}${
-    state.client === "all" ? "" : ` · ${CLIENTS[state.client] || state.client}`
-  }`;
-  dailyChart(summary, "model", null, {
-    host: "report-trend",
-    legendHost: "report-trend-legend",
-    tooltipHost: "report-trend-tip",
-    colorFor: (name) => colors.get(name),
-    filter: state.trendModel,
-    valueLabels: true,
+  const { dimension, metric, trendModel, shape } = state;
+  const single = summary.days.length === 1;
+  $("report-shapes").hidden = single;
+  $("report-trend-title").textContent = single ? "单日用量对比" : "用量趋势";
+  $("report-model-chip").hidden = !trendModel;
+  $("report-model-chip-text").textContent = trendModel;
+  $("report-model-chip").title = "清除模型筛选";
+  for (const button of document.querySelectorAll("[data-dimension]"))
+    button.setAttribute("aria-pressed", String(button.dataset.dimension === dimension));
+  const scope = trendModel || (dimension === "model" ? "全部模型" : "按工具");
+  const data = reportTrend(summary, metric, trendModel);
+  const mean = Math.round(data.total / summary.range);
+  const sources = $("report-attribution");
+  sources.hidden = !trendModel || !data.total;
+  sources.replaceChildren();
+  if (!sources.hidden) {
+    sources.append(element("b", `来源工具 · ${format(data.total)} Token`));
+    for (const tool of data.tools.filter(t => t.tokens)) {
+      const label = element("span", `${CLIENTS[tool.name] || tool.name}  ${percent(tool.share)}`);
+      label.title = `${exact(tool.tokens)} Token`;
+      sources.append(label);
+    }
+  }
+  const notes = [scope, rangeLabel(), state.client === "all" ? "" : CLIENTS[state.client],
+    single ? "" : `日均 ${format(mean)}`, summary.unavailable.includes(metric) ? "部分来源未提供该分项" : ""];
+  $("report-trend-subtitle").textContent = notes.filter(Boolean).join(" · ");
+  const palette = dimension === "model" ? colorMap(summary.models) : toolColorMap(summary.tools);
+  for (const row of dimension === "model" ? data.models : data.tools)
+    if (row.tokens && !palette.has(row.name)) palette.set(row.name, COLORS[palette.size % COLORS.length]);
+  dailyChart(data, dimension, null, {
+    host: "report-trend", legendHost: "report-trend-legend", tooltipHost: "report-trend-tip",
+    colorFor: (name) => palette.get(name),
+    filter: trendModel, valueLabels: true, shape, mean,
   });
 }
 
 // 近 24 小时双轴折线（几何迁移自 Agent2API 报表 trend 版式）：
 // 左轴缓存占比（蓝线，0–100%），右轴 Token（琥珀线），横轴北京时间整点。
 const HOURLY_LEFT = 63;
-const HOURLY_RIGHT = 737;
 const HOURLY_TOP = 28;
 const HOURLY_BOTTOM = 183;
 const STEP_LADDER = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
@@ -528,10 +560,12 @@ export function pointLabelIndexes(slots, width) {
   return kept;
 }
 
-export function hourlyChart(host, slots, tipHost = null) {
+export function hourlyChart(host, slots, tipHost = null, { showCache = true, showTokens = true } = {}) {
+  const width = Math.max(360, host.clientWidth);
+  const right = width - 64;
   if (tipHost) tipHost.hidden = true;
   const root = svg("svg", {
-    viewBox: "0 0 800 217",
+    viewBox: `0 0 ${width} 217`,
     role: "img",
     "aria-label": "近 24 小时用量趋势",
   });
@@ -556,7 +590,7 @@ export function hourlyChart(host, slots, tipHost = null) {
     root.append(
       svg("line", {
         x1: HOURLY_LEFT,
-        x2: HOURLY_RIGHT,
+        x2: right,
         y1: y,
         y2: y,
         stroke: i === 0 ? "#d2dcd8" : "#e8eeeb",
@@ -564,17 +598,17 @@ export function hourlyChart(host, slots, tipHost = null) {
       }),
       svg(
         "text",
-        { x: HOURLY_LEFT - 8, y: y + 4, "text-anchor": "end", fill: "#2f6ea8", "font-size": 11 },
+        { x: HOURLY_LEFT - 8, y: y + 4, "text-anchor": "end", fill: "#2f6ea8", visibility: showCache ? "visible" : "hidden", "font-size": 11 },
         `${i * 25}%`,
       ),
       svg(
         "text",
-        { x: HOURLY_RIGHT + 8, y: y + 4, fill: "#b3671c", "font-size": 11 },
+        { x: right + 8, y: y + 4, fill: "#b3671c", visibility: showTokens ? "visible" : "hidden", "font-size": 11 },
         format((maxTokens * i) / 4),
       ),
     );
   }
-  const step = (HOURLY_RIGHT - HOURLY_LEFT) / (slots.length - 1);
+  const step = (right - HOURLY_LEFT) / (slots.length - 1);
   const x = (i) => HOURLY_LEFT + i * step;
   const tokenY = (tokens) => HOURLY_BOTTOM - ((HOURLY_BOTTOM - HOURLY_TOP) * tokens) / maxTokens;
   const shareY = (share) => HOURLY_BOTTOM - (HOURLY_BOTTOM - HOURLY_TOP) * share;
@@ -588,45 +622,31 @@ export function hourlyChart(host, slots, tipHost = null) {
       ),
     );
   }
-  const tokenPts = slots.map((s, i) => [round1(x(i)), round1(tokenY(s.tokens))]);
-  if (slots.some((s) => s.tokens > 0)) {
-    const areaD =
-      `M ${tokenPts[0][0]} ${HOURLY_BOTTOM} L ` +
-      tokenPts.map(([px, py]) => `${px} ${py}`).join(" L ") +
-      ` L ${tokenPts[tokenPts.length - 1][0]} ${HOURLY_BOTTOM} Z`;
-    root.append(svg("path", { d: areaD, fill: "url(#hourly-token-grad)" }));
+  function drawSegments(value, color, area) {
+    let points = [];
+    const flush = () => {
+      if (points.length > 1) {
+        if (area) root.append(svg("polygon", {
+          points: [[points[0][0], HOURLY_BOTTOM], ...points, [points.at(-1)[0], HOURLY_BOTTOM]].join(" "),
+          fill: "url(#hourly-token-grad)",
+        }));
+        root.append(svg("polyline", {
+          points: points.join(" "), stroke: color, fill: "none",
+          "stroke-width": 2, "stroke-linejoin": "round",
+          ...(area ? {} : { "stroke-dasharray": "5 3" }),
+        }));
+      }
+      points = [];
+    };
+    slots.forEach((slot, i) => {
+      const y = value(slot);
+      if (y == null) flush();
+      else points.push([round1(x(i)), round1(y)]);
+    });
+    flush();
   }
-  const points = (getter) =>
-    slots
-      .map((slot, i) => (getter(slot) === null ? null : `${x(i)},${getter(slot)}`))
-      .filter(Boolean)
-      .join(" ");
-  // 缓存占比折线：无用量的小时没有命中率，断线处理
-  const sharePoints = [];
-  slots.forEach((slot, i) => {
-    if (slot.cacheShare !== null) sharePoints.push(`${x(i)},${shareY(slot.cacheShare)}`);
-  });
-  if (sharePoints.length > 1)
-    root.append(
-      svg("polyline", {
-        points: sharePoints.join(" "),
-        fill: "none",
-        stroke: "#3576b7",
-        "stroke-width": 2,
-        "stroke-dasharray": "5 3",
-        "stroke-linejoin": "round",
-      }),
-    );
-  if (slots.some((s) => s.tokens > 0))
-    root.append(
-      svg("polyline", {
-        points: points((s) => tokenY(s.tokens)),
-        fill: "none",
-        stroke: "#ce7a26",
-        "stroke-width": 2.2,
-        "stroke-linejoin": "round",
-      }),
-    );
+  if (showTokens) drawSegments(s => s.known ? tokenY(s.tokens) : null, "#ce7a26", true);
+  if (showCache) drawSegments(s => s.cacheShare === null ? null : shareY(s.cacheShare), "#3576b7", false);
   const crosshair = svg("line", {
     x1: HOURLY_LEFT,
     x2: HOURLY_LEFT,
@@ -641,7 +661,7 @@ export function hourlyChart(host, slots, tipHost = null) {
   const shareDots = [];
   const tokenDots = [];
   slots.forEach((slot, i) => {
-    const sDot = slot.cacheShare !== null
+    const sDot = showCache && slot.cacheShare !== null
       ? svg("circle", {
           cx: x(i),
           cy: shareY(slot.cacheShare),
@@ -653,7 +673,7 @@ export function hourlyChart(host, slots, tipHost = null) {
       : null;
     if (sDot) root.append(sDot);
     shareDots.push(sDot);
-    const tDot = slot.tokens
+    const tDot = showTokens && slot.known
       ? svg("circle", {
           cx: x(i),
           cy: tokenY(slot.tokens),
@@ -667,7 +687,7 @@ export function hourlyChart(host, slots, tipHost = null) {
     tokenDots.push(tDot);
   });
   // 点标注防重叠：先落 Token 标注，再落缓存占比标注；按真实文本对齐区间检测碰撞，绝不叠字。
-  const labels = pointLabelIndexes(slots, HOURLY_RIGHT - HOURLY_LEFT);
+  const labels = pointLabelIndexes(slots, right - HOURLY_LEFT);
   const firstData = labels[0];
   const lastData = labels[labels.length - 1];
   const xSpan = (px, anchor, width = 56) =>
@@ -683,7 +703,7 @@ export function hourlyChart(host, slots, tipHost = null) {
       ([bx0, bx1, by]) => x0 < bx1 + 4 && x1 + 4 > bx0 && Math.abs(py - by) < 22,
     );
   };
-  for (const i of labels) {
+  for (const i of showTokens ? labels : []) {
     const slot = slots[i];
     const px = x(i);
     let py = Math.max(HOURLY_TOP + 10, tokenY(slot.tokens) - 9);
@@ -695,6 +715,10 @@ export function hourlyChart(host, slots, tipHost = null) {
       }
     }
     const anchor = i === firstData ? "start" : i === lastData ? "end" : "middle";
+    if (collides(px, py, anchor)) {
+      py = py + 24 < HOURLY_BOTTOM ? py + 24 : py - 24;
+      if (collides(px, py, anchor)) continue;
+    }
     const [bx0, bx1] = xSpan(px, anchor);
     placedBoxes.push([bx0, bx1, py]);
     root.append(
@@ -711,7 +735,7 @@ export function hourlyChart(host, slots, tipHost = null) {
       ),
     );
   }
-  for (const i of labels) {
+  for (const i of showCache ? labels : []) {
     const slot = slots[i];
     if (slot.cacheShare === null) continue;
     const px = x(i);
@@ -741,7 +765,7 @@ export function hourlyChart(host, slots, tipHost = null) {
   slots.forEach((slot, i) => {
     const info = [
       slot.label,
-      `${slot.tokens.toLocaleString()} Token`,
+      slot.known ? `${slot.tokens.toLocaleString()} Token` : "无记录",
       slot.cacheShare === null ? "" : `缓存占比 ${Math.round(slot.cacheShare * 100)}%`,
       slot.clients.length ? `工具 ${slot.clients.join("、")}` : "",
       slot.models.length ? `模型 ${slot.models.join("、")}` : "",
@@ -756,7 +780,7 @@ export function hourlyChart(host, slots, tipHost = null) {
       fill: "transparent",
     });
     hit.setAttribute("aria-label", info);
-    hit.append(svg("title", {}, info));
+    if (!tipHost) hit.append(svg("title", {}, info));
     hit.onmouseenter = () => {
       crosshair.setAttribute("x1", x(i));
       crosshair.setAttribute("x2", x(i));
@@ -766,7 +790,7 @@ export function hourlyChart(host, slots, tipHost = null) {
       if (tipHost) {
         const nodes = [];
         const head = element("div", slot.hour || slot.label, "tip-title");
-        const total = element("strong", `${exact(slot.tokens)} Token`, "tip-total");
+        const total = element("strong", slot.known ? `${exact(slot.tokens)} Token` : "无记录", "tip-total");
         nodes.push(head, total);
         if (slot.cacheShare !== null) {
           const row = element("div", undefined, "tip-row");
@@ -788,11 +812,11 @@ export function hourlyChart(host, slots, tipHost = null) {
         }
         tipHost.replaceChildren(...nodes);
         tipHost.hidden = false;
-        const leftPct = Math.min(82, Math.max(18, (x(i) / 800) * 100));
-        tipHost.style.left = `${leftPct}%`;
+        const half = tipHost.offsetWidth / 2;
+        tipHost.style.left = `${Math.max(half, Math.min(host.clientWidth - half, x(i) * host.clientWidth / width))}px`;
         const anchorY = slot.tokens ? tokenY(slot.tokens) : HOURLY_BOTTOM - 40;
         tipHost.style.top = `${Math.max(8, Math.round((anchorY / 217) * (host.clientHeight || 200)) - 12)}px`;
-        tipHost.classList.toggle("align-right", leftPct > 72);
+
       }
     };
     hit.onmouseleave = () => {
@@ -845,51 +869,86 @@ function renderHeatmap(current) {
       d.level === -1 ? "unknown" : d.level === 0 ? "zero" : `level-${d.level}`,
     );
     cell.type = "button";
-    cell.disabled = true;
-    cell.tabIndex = -1;
+    cell.tabIndex = d.date === days.at(-1).date ? 0 : -1;
+    cell.onkeydown = (e) => {
+      const delta = { ArrowDown: 1, ArrowUp: -1, ArrowLeft: -7, ArrowRight: 7 }[e.key];
+      if (!delta) return;
+      e.preventDefault();
+      const next = grid.querySelector(`[data-date="${shiftDate(d.date, delta)}"]`);
+      if (next) { next.focus(); next.click(); }
+    };
+    cell.onclick = () => {
+      for (const other of grid.querySelectorAll("button")) {
+        other.tabIndex = -1;
+        other.removeAttribute("aria-pressed");
+      }
+      cell.tabIndex = 0;
+      cell.setAttribute("aria-pressed", "true");
+      const top = d.models[0];
+      $("report-day-info").textContent = description + (top?.tokens ? ` · ${top.name} ${percent(top.share)}` : "");
+    };
     cell.dataset.date = d.date;
     const description = `${d.date}，${d.known ? exact(d.total) + " Token" : "未发现记录"}`;
     cell.title = description;
     cell.setAttribute("aria-label", description);
     grid.append(cell);
   }
+  $("report-day-info").textContent = "点选日期查看当日用量与主力模型";
   $("report-heat-subtitle").textContent = `${days[0].date} — ${days[days.length - 1].date} · 北京时间`;
 }
 
 function renderHourly(current) {
-  const hourly = hourlyReport(current.snapshot?.hours);
-  $("report-hourly-empty").hidden = hourly.hasData;
-  if (!hourly.hasData) {
+  const { hasData, slots } = hourlyReport(current.snapshot?.hours);
+  $("report-hourly-empty").hidden = hasData;
+  const stats = $("report-hourly-stats");
+  stats.replaceChildren();
+  stats.hidden = !hasData;
+  const legend = $("report-hourly-legend");
+  legend.replaceChildren();
+  if (!hasData) {
     $("report-hourly").replaceChildren();
-    $("report-hourly-legend").replaceChildren();
     $("report-hourly-tip").hidden = true;
     return;
   }
-  hourlyChart($("report-hourly"), hourly.slots, $("report-hourly-tip"));
-  $("report-hourly-legend").replaceChildren(
-    (() => {
-      const item = element("span");
-      const dot = element("i");
-      dot.style.backgroundColor = "#3576b7";
-      item.append(dot, document.createTextNode("缓存占比"));
-      return item;
-    })(),
-    (() => {
-      const item = element("span");
-      const dot = element("i");
-      dot.style.backgroundColor = "#ce7a26";
-      item.append(dot, document.createTextNode("Token"));
-      return item;
-    })(),
-  );
+  const total = slots.reduce((sum, s) => sum + s.tokens, 0);
+  const cache = slots.reduce((sum, s) => sum + s.tokens * (s.cacheShare || 0), 0);
+  const peak = slots.reduce((a, b) => b.tokens > a.tokens ? b : a);
+  for (const [label, value] of [
+    ["24 小时总量", format(total)], ["整体缓存占比", percent(cache / total)],
+    ["活跃小时", slots.filter(s => s.tokens).length + " / 24"],
+    [`峰值 · ${peak.label}`, format(peak.tokens)],
+  ]) {
+    const item = element("div", label);
+    item.append(element("strong", value));
+    stats.append(item);
+  }
+  for (const [key, label, color] of [["showCache", "缓存占比", "#3576b7"], ["showTokens", "Token", "#ce7a26"]]) {
+    const button = element("button");
+    const item = element("span");
+    const dot = element("i");
+    dot.style.backgroundColor = color;
+    item.append(dot, document.createTextNode(label));
+    button.append(item);
+    button.setAttribute("aria-pressed", String(state[key]));
+    button.onclick = () => {
+      state[key] = !state[key];
+      if (!state.showCache && !state.showTokens)
+        state[key === "showCache" ? "showTokens" : "showCache"] = true;
+      renderHourly(current);
+      legend.children[key === "showCache" ? 0 : 1].focus({ preventScroll: true });
+    };
+    legend.append(button);
+  }
+  hourlyChart($("report-hourly"), slots, $("report-hourly-tip"), state);
 }
 
 function setTrendModel(name) {
   state.trendModel = name;
-  renderCards(latest);
+  state.dimension = "model";
   renderDonuts();
   renderTable();
   refreshTrend();
+  if (name) $("report-trend-panel").scrollIntoView({ block: "start" });
 }
 
 const BUCKET_ORDER = ["cache_read", "cache_write", "input", "output", "reasoning"];
@@ -1020,10 +1079,17 @@ function invalidate() {
 export function renderReport(current) {
   if (!current || document.getElementById("report-view")?.hidden) return;
   latest = current;
+  // 窗口跨过北京时间午夜后，移除已超出留存范围的起始日期。
+  const first = shiftDate(todayISO(), -89);
+  if (typeof state.range === "object" && state.range.start < first) {
+    state.range = { start: first, end: state.range.end < first ? first : state.range.end };
+    $("report-start").value = first;
+    $("report-end").value = state.range.end;
+  }
   const key = JSON.stringify([
     current.snapshot?.captured_at,
     current.lastCollectedAt,
-    state,
+    state.range, state.includeCache, state.client,
     todayISO(),
     Math.floor(Date.now() / 3_600_000),
   ]);
@@ -1034,6 +1100,7 @@ export function renderReport(current) {
     range: state.range,
     includeCache: state.includeCache,
   });
+  if (!summary.models.some(m => m.name === state.trendModel)) state.trendModel = "";
   colors = colorMap(summary.models);
   renderCards(current);
   renderDonuts();
@@ -1058,25 +1125,79 @@ export function initReportControls() {
     select.append(option);
   }
   const selectControl = enhanceSelect(select);
+  for (const button of document.querySelectorAll("[data-report-range]"))
+    button.setAttribute("aria-pressed", String(button.dataset.reportRange === state.range));
   select.onchange = () => {
     state.client = select.value;
     invalidate();
   };
   const buttons = [...document.querySelectorAll("[data-report-range]")];
+  const form = $("report-dates");
+  const start = $("report-start");
+  const end = $("report-end");
+  const markRange = (range) => {
+    for (const button of buttons)
+      button.setAttribute("aria-pressed", String(button.dataset.reportRange === range));
+  };
   for (const button of buttons) {
     button.onclick = () => {
-      state.range = button.dataset.reportRange;
-      for (const b of buttons)
-        b.setAttribute("aria-pressed", String(b === button));
+      const range = button.dataset.reportRange;
+      form.hidden = range !== "custom";
+      $("report-date-error").textContent = "";
+      if (!form.hidden) {
+        start.min = end.min = shiftDate(todayISO(), -89);
+        start.max = end.max = todayISO();
+        start.value = summary.start;
+        end.value = summary.end;
+        start.focus();
+        return;
+      }
+      state.range = range;
+      markRange(range);
       invalidate();
     };
   }
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    try {
+      state.range = reportPeriod({ start: start.value, end: end.value });
+    } catch (err) {
+      $("report-date-error").textContent = err.message;
+      return;
+    }
+    $("report-date-error").textContent = "";
+    markRange("custom");
+    invalidate();
+  };
   $("report-cache").onchange = (event) => {
     state.includeCache = event.target.checked;
     invalidate();
   };
-  $("report-model-chip").onclick = () => {
-    if (state.trendModel) setTrendModel("");
-  };
+  $("report-model-chip").onclick = () => setTrendModel("");
+  $("report-search").oninput = renderTable;
+  $("report-sort").onchange = renderTable;
+  $("report-limit").onchange = e => { state.limit = Number(e.target.value); renderDonuts(); };
+  $("report-threshold").onchange = e => { state.threshold = Number(e.target.value); renderDonuts(); };
+  $("report-metric").onchange = e => { state.metric = e.target.value; refreshTrend(); };
+  for (const button of document.querySelectorAll("[data-dimension]"))
+    button.onclick = () => {
+      state.dimension = button.dataset.dimension;
+      if (state.dimension === "tool") state.trendModel = "";
+      invalidate();
+    };
+  for (const button of document.querySelectorAll("[data-shape]"))
+    button.onclick = () => {
+      state.shape = button.dataset.shape;
+      for (const b of button.parentElement.children) b.setAttribute("aria-pressed", String(b === button));
+      refreshTrend();
+    };
+  let width = 0;
+  new ResizeObserver(([entry]) => {
+    const next = Math.round(entry.contentRect.width);
+    if (!next || next === width || !summary) return;
+    width = next;
+    refreshTrend();
+    renderHourly(latest);
+  }).observe($("report-view"));
   return selectControl;
 }

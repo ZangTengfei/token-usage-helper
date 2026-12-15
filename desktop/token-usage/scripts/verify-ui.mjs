@@ -224,6 +224,7 @@ try {
   await page.locator("#report-models tr").first().click();
   assert.match(await page.locator("#report-trend-subtitle").innerText(), /^codex-fixture · 近 30 天/);
   assert.equal(await page.locator("#report-model-chip").isVisible(), true);
+  assert.match(await page.locator("#report-attribution").innerText(), /Codex/);
   assert.equal(
     await page.locator("#report-models tr.selected td").first().innerText(),
     "codex-fixture",
@@ -257,6 +258,41 @@ try {
   assert.equal(await page.locator("#report-heat button").count(), 90);
   assert.equal(await page.locator("#report-heat .unknown").count(), 8);
   assert.ok(await page.locator("#report-heat-months span").count() >= 3);
+  assert.equal(await page.locator("#report-trend .day-compare").count(), 3);
+  await page.locator("#report-heat button").last().click();
+  assert.match(await page.locator("#report-day-info").innerText(), /codex-fixture/);
+  await page.keyboard.press("ArrowUp");
+  assert.ok((await page.locator("#report-day-info").innerText()).includes(shiftDate(today,-1)));
+  await page.locator("#report-hourly-legend button").first().click();
+  assert.equal(await page.locator("#report-hourly polyline").count(), 1);
+  await page.locator("#report-hourly-legend button").first().click();
+  await page.locator("#report-search").fill("claude");
+  assert.equal(await page.locator("#report-models tr").count(), 1);
+  await page.locator("#report-search").fill("");
+  await page.locator("[data-report-range=custom]").click();
+  await page.locator("#report-end").fill(shiftDate(today,-1));
+  await page.locator("#report-dates button").click();
+  assert.match(await page.locator("#report-date-error").innerText(), /开始日期/);
+  const period = { start: shiftDate(today,-6), end: shiftDate(today,-1) };
+  await page.locator("#report-start").fill(period.start);
+  await page.locator("#report-dates button").click();
+  assert.equal(await page.locator("#report-total").innerText(), compact(reportSummary(snapshot, {range:period}).total));
+  await page.locator("[data-dimension=tool]").click();
+  await page.locator("[data-shape=line]").click();
+  await page.locator("#report-metric").selectOption("input");
+  assert.equal(await page.locator("#report-trend .daily-line").count(), 3);
+  await page.locator("#report-tool-donut .donut-item").first().click();
+  assert.equal(await page.locator("#report-client").inputValue(), "codex");
+  assert.equal(await page.locator("#report-trend .daily-line").count(), 1);
+  await page.locator("#report-tool-donut .donut-item").first().click();
+  await page.locator("[data-dimension=model]").click();
+  await page.locator("[data-shape=bar]").click();
+  await page.locator("#report-metric").selectOption("total");
+  await page.locator("[data-report-range='30']").click();
+  await page.locator("#report-threshold").selectOption("0.05");
+  assert.equal(await page.locator("#report-model-donut .donut-item").count(), 3);
+  assert.ok(await page.locator("#report-model-donut path title").last().textContent().then(t => t.includes("其他")));
+  await page.locator("#report-threshold").selectOption("0.01");
   await page.screenshot({ path: join(output, "05-report.png"), fullPage: true });
   await page.locator("nav button[data-view=sources]").click();
   assert.equal(await page.locator("#sources-list input").count(), sourceCount);
@@ -488,8 +524,18 @@ try {
         .setSize(width, 860);
     }, width);
     await page.waitForFunction((width) => innerWidth === width, width);
-    for (const view of ["overview", "tools", "sources", "settings"]) {
+    for (const view of ["overview", "tools", "report", "sources", "settings"]) {
       await page.locator(`nav button[data-view=${view}]`).click();
+      if (view === "report") {
+        await page.waitForFunction(() => {
+          const plot = document.getElementById("report-trend");
+          return plot.querySelector("svg")?.viewBox.baseVal.width === plot.clientWidth;
+        });
+        assert.deepEqual(await page.locator("#report-view .report-panel").evaluateAll(
+          panels => panels.filter(p => p.scrollWidth > p.clientWidth + 1).map(p => p.querySelector("h2").textContent)
+        ), [], `report overflow at ${width}`);
+        await page.screenshot({ path: join(output, `report-${width}.png`), fullPage: true });
+      }
       assert.equal(
         await page.evaluate(
           () => document.documentElement.scrollWidth > innerWidth,
@@ -502,6 +548,7 @@ try {
         {
           overview: "总览",
           tools: "工具与模型",
+          report: "用量报表",
           sources: "统计来源",
           settings: "设置",
         }[view],

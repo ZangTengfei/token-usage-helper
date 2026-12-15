@@ -25,7 +25,6 @@ function niceAxisMax(peak) {
   return step * pow * 4;
 }
 const left = 63,
-  right = 740,
   top = 28,
   bottom = 183;
 function svg(tag, attrs = {}, text) {
@@ -35,16 +34,16 @@ function svg(tag, attrs = {}, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
-function chart(host, name) {
+function chart(host, name, width) {
   const root = svg("svg", {
-    viewBox: "0 0 800 217",
+    viewBox: `0 0 ${width} 217`,
     role: "group",
     "aria-label": name,
   });
   host.replaceChildren(root);
   return root;
 }
-function axis(root, max) {
+function axis(root, max, right) {
   for (let i = 0; i <= 4; i++) {
     const y = bottom - (i * (bottom - top)) / 4;
     root.append(
@@ -75,9 +74,9 @@ function label(root, x, y, text, anchor = "middle") {
     ),
   );
 }
-function pointInfo(node, text) {
+function pointInfo(node, text, nativeTitle) {
   node.setAttribute("aria-label", text);
-  node.append(svg("title", {}, text));
+  if (nativeTitle) node.append(svg("title", {}, text));
 }
 function legend(host, names) {
   host.replaceChildren(
@@ -101,11 +100,11 @@ function showTooltip(tip, host, svgX, svgY, htmlBuilder) {
   if (!tip) return;
   tip.replaceChildren(...htmlBuilder());
   tip.hidden = false;
-  const hostWidth = host.clientWidth || 760;
-  const leftPct = Math.min(82, Math.max(18, (svgX / 800) * 100));
-  tip.style.left = `${leftPct}%`;
+  const width = host.querySelector("svg").viewBox.baseVal.width;
+  const half = tip.offsetWidth / 2;
+  tip.style.left = `${Math.max(half, Math.min(host.clientWidth - half, svgX / width * host.clientWidth))}px`;
   tip.style.top = `${Math.max(8, Math.round((svgY / 217) * (host.clientHeight || 200)) - 10)}px`;
-  tip.classList.toggle("align-right", leftPct > 72 && hostWidth > 420);
+
 }
 
 function hideTooltip(tip) {
@@ -142,7 +141,7 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
     name === "其他"
       ? "#82909a"
       : colorFor
-        ? colorFor(name) || "#82909a"
+        ? colorFor(named[index].name) || colors[index]
         : colors[index];
   legend(
     legendHost,
@@ -152,7 +151,9 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
     host.textContent = filter ? "当前范围该模型暂无用量。" : "当前范围暂无用量。";
     return;
   }
-  const root = chart(host, "每日 Token 用量");
+  const width = options.shape ? Math.max(360, host.clientWidth) : 800;
+  const right = options.shape ? width - 32 : 740;
+  const root = chart(host, "每日 Token 用量", width);
   const indexes = new Map(named.map((r, i) => [r.name, i]));
   // 其他桶只在未筛选且超出 8 个系列时存在；筛选时非目标模型直接跳过。
   const otherAt = !filter && series.length > 8 ? names.length - 1 : -1;
@@ -169,17 +170,62 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
     }
     return values;
   });
-  const rawMax = Math.max(...perDay.map((v) => v.reduce((a, b) => a + b, 0)));
+  if (options.shape && report.days.length === 1) {
+    // 单日没有跨日趋势，按同一比例尺横向比较各系列。
+    legendHost.replaceChildren();
+    const max = Math.max(...perDay[0]);
+    const rows = names.map((name, index) => {
+      const row = document.createElement("div");
+      row.className = "day-compare";
+      const label = document.createElement("span");
+      label.textContent = name;
+      const track = document.createElement("div");
+      const fill = document.createElement("i");
+      fill.style.width = `${100 * perDay[0][index] / max}%`;
+      fill.style.background = colorOf(name, index);
+      track.append(fill);
+      const value = document.createElement("b");
+      value.textContent = exact(perDay[0][index]);
+      row.append(label, track, value);
+      return row;
+    });
+    host.replaceChildren(...rows);
+    return;
+  }
+  const line = options.shape === "line";
+  const rawMax = Math.max(...perDay.map(v => line ? Math.max(...v) : v.reduce((a,b) => a+b, 0)));
   const max = options.valueLabels ? niceAxisMax(rawMax * 1.08) : rawMax;
-  axis(root, max);
+  axis(root, max, right);
   const step = (right - left) / report.days.length;
-  const barWidth = Math.min(48, Math.max(4, step * 0.68));
+  const barWidth = Math.min(48, step * 0.72);
   const labelMode = options.valueLabels ? valueLabelMode(report.days.length) : "none";
   const sums = perDay.map((v) => v.reduce((a, b) => a + b, 0));
   const peakIndex = sums.reduce(
     (best, sum, i) => (sum > (sums[best] || 0) ? i : best),
     0,
   );
+  const ordinate = n => bottom - (bottom - top) * n / max;
+  if (line) {
+    names.forEach((name, j) => {
+      let path = "";
+      const color = colorOf(name, j);
+      perDay.forEach((values, i) => {
+        if (!report.days[i].known) return;
+        const x = left + (i + 0.5) * step;
+        const y = ordinate(values[j]);
+        path += `${i && report.days[i-1].known ? "L" : "M"}${x},${y} `;
+        root.append(svg("circle", { cx: x, cy: y, r: step < 12 ? 1.8 : 3, fill: color }));
+      });
+      root.append(svg("path", { d: path, stroke: color, "stroke-width": 2,
+        "stroke-linejoin": "round", fill: "none", class: "daily-line" }));
+    });
+  }
+  if (options.mean > 0 && (!line || names.length === 1)) {
+    const y = ordinate(options.mean);
+    root.append(svg("line", { x1: left, x2: right, y1: y, y2: y,
+      stroke: "#70837c", "stroke-dasharray": "5 4" }));
+    label(root, right + 3, y + 4, "均", "start");
+  }
   const dayGroups = [];
   const highlightDay = (activeIdx) => {
     dayGroups.forEach((g, idx) => {
@@ -198,11 +244,12 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
       group,
       [
         day.date,
-        day.known ? day.total.toLocaleString() + " Token" : "无记录",
+        day.known ? sums[i].toLocaleString() + " Token" : "无记录",
         ...values.flatMap((n, j) =>
           n ? [names[j] + " " + n.toLocaleString()] : [],
         ),
       ].join(" · "),
+      !tipHost,
     );
     const hoverGuide = svg("rect", {
       x: x - Math.max(barWidth / 2 + 3, step * 0.42),
@@ -240,9 +287,10 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
       .map((n, j) => (n > 0 ? j : -1))
       .filter((j) => j >= 0);
     const topSegment = nonZeroIndexes[nonZeroIndexes.length - 1];
-    values.forEach((n, j) => {
+    if (line) y = ordinate(Math.max(...values));
+    else values.forEach((n, j) => {
       if (!n) return;
-      const h = Math.max(1.5, ((bottom - top) * n) / max);
+      const h = ((bottom - top) * n) / max;
       y -= h;
       const isTop = j === topSegment;
       group.append(
@@ -258,9 +306,9 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
     });
     // 柱顶标注：≤7 天横排，>7 天仅峰值；带微胶囊底色，视觉更利落。
     const sum = sums[i];
-    if (labelMode !== "none" && sum > 0) {
+    if (labelMode !== "none" && sum > 0 && (!line || names.length === 1)) {
       const text = short.format(sum);
-      if (labelMode === "inline" || (labelMode === "peak" && i === peakIndex)) {
+      if ((labelMode === "inline" && step > 56) || i === peakIndex) {
         group.append(
           svg(
             "text",

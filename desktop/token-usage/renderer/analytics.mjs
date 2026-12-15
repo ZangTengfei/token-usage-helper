@@ -116,17 +116,17 @@ export function normalizeLocalSnapshot(value, now = new Date()) {
     ...(hours && hours.length ? { hours } : {}),
   };
 }
-export function aggregate(rows, includeCache = true) {
+export function aggregate(rows, includeCache = true, field = null) {
   const buckets = Object.fromEntries(FIELDS.map((f) => [f, 0])),
     tools = new Map(),
     models = new Map();
   for (const r of rows) {
     for (const f of FIELDS) buckets[f] += r[f];
-    const n = tokenTotal(r, includeCache);
+    const n = field ? r[field] : tokenTotal(r, includeCache);
     tools.set(r.client, (tools.get(r.client) || 0) + n);
     models.set(r.model, (models.get(r.model) || 0) + n);
   }
-  const total = rows.reduce((n, r) => n + tokenTotal(r, includeCache), 0),
+  const total = field ? buckets[field] : rows.reduce((n, r) => n + tokenTotal(r, includeCache), 0),
     all = rows.reduce((n, r) => n + tokenTotal(r), 0);
   const rank = (map) =>
     [...map]
@@ -159,6 +159,10 @@ export function dashboard(
       r.date <= today &&
       (client === "all" || r.client === client),
   );
+  return summarizeDays(rows, client, includeCache, start, today, count);
+}
+
+function summarizeDays(rows, client, includeCache, start, today, count) {
   const daily = new Map();
   for (const row of rows) {
     if (!daily.has(row.date)) daily.set(row.date, []);
@@ -240,12 +244,14 @@ export function modelBreakdown(rows, includeCache = true) {
           name: r.model,
           last: "",
           days: new Set(),
+          unavailable: new Set(),
           tokens: 0,
           fields: Object.fromEntries(FIELDS.map((f) => [f, 0])),
         }),
       );
     if (r.date > item.last) item.last = r.date;
     item.days.add(r.date);
+    for (const f of r.unavailable || []) item.unavailable.add(f);
     item.tokens += tokenTotal(r, includeCache);
     for (const f of FIELDS) item.fields[f] += r[f];
   }
@@ -255,37 +261,71 @@ export function modelBreakdown(rows, includeCache = true) {
       tokens: item.tokens,
       last: item.last,
       activeDays: item.days.size,
+      unavailable: [...item.unavailable],
       fields: item.fields,
     }))
     .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
 }
 
-// 用量报表页数据装配：档位 today/7/30/90（非法按 30 兜底），聚合复用 dashboard。
+// 报表只使用北京时间最近 90 个自然日，起止日都计入。
+export function reportPeriod(range, now = new Date()) {
+  const today = todayISO(now);
+  const first = shiftDate(today, -89);
+  if (typeof range === "object" && range) {
+    const { start, end } = range;
+    const valid = (date) => /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+      date >= first && date <= today && Number.isFinite(Date.parse(date)) &&
+      shiftDate(date, 0) === date;
+    if (!valid(start) || !valid(end) || start > end)
+      throw new RangeError("请选择近 90 天内的有效日期，开始日期不能晚于结束日期。");
+    return { start, end };
+  }
+  if (range === "yesterday") {
+    const yesterday = shiftDate(today, -1);
+    return { start: yesterday, end: yesterday };
+  }
+  if (range === "month") return { start: today.slice(0, 8) + "01", end: today };
+  const count = range === "today" ? 1 : [7, 30, 90].includes(Number(range)) ? Number(range) : 30;
+  return { start: shiftDate(today, 1 - count), end: today };
+}
+
 export function reportSummary(
   snapshot,
   { client = "all", range = 30, includeCache = true, now = new Date() } = {},
-) {  const count =
-    range === "today"
-      ? 1
-      : [7, 30, 90].includes(Number(range))
-        ? Number(range)
-        : 30;
-  const base = dashboard(snapshot, { client, range: count, includeCache, now });
-  const activeDays = base.days.filter((d) => d.known && d.total > 0).length;
+) {
+  const { start, end } = reportPeriod(range, now);
+  const count = (Date.parse(end) - Date.parse(start)) / 86400000 + 1;
+  const rows = (snapshot?.rows || []).filter((r) =>
+    r.date >= start && r.date <= end && (client === "all" || r.client === client));
+  const base = summarizeDays(rows, client, includeCache, start, end, count);
   return {
     ...base,
-    activeDays,
+    rows,
+    end,
+    activeDays: base.days.filter((d) => d.known && d.total > 0).length,
     streak: streak(base.days),
     dailyAvg: Math.round(base.total / count),
-    breakdown: modelBreakdown(
-      (snapshot?.rows || []).filter(
-        (r) =>
-          r.date >= base.start &&
-          r.date <= base.today &&
-          (client === "all" || r.client === client),
-      ),
-      includeCache,
-    ),
+    breakdown: modelBreakdown(rows, includeCache),
+  };
+}
+
+// 保留报表日期轴。筛选模型时，其它模型的记录不能让无数据的日期变成零。
+export function reportTrend(summary, metric, model = "") {
+  const field = FIELDS.includes(metric) ? metric : null;
+  if (!field && !model) return summary;
+  const rows = summary.rows.filter(r => (!model || r.model === model) &&
+    !(field && r.unavailable?.includes(field) && !r[field]));
+  const byDate = new Map();
+  for (const r of rows) {
+    if (!byDate.has(r.date)) byDate.set(r.date, []);
+    byDate.get(r.date).push(r);
+  }
+  return {
+    ...aggregate(rows, summary.includeCache, field),
+    days: summary.days.map(({ date }) => ({
+      date, known: byDate.has(date),
+      ...aggregate(byDate.get(date) || [], summary.includeCache, field),
+    })),
   };
 }
 
@@ -311,6 +351,7 @@ export function hourlyReport(hours, now = new Date()) {
     slots.push({
       hour,
       label: hour.slice(11, 13) + ":00",
+      known: !!item,
       tokens,
       cacheShare:
         item && tokens

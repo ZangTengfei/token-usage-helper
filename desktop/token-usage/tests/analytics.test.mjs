@@ -8,6 +8,8 @@ import {
   shiftDate,
   streak,
   modelBreakdown,
+  reportPeriod,
+  reportTrend,
   reportSummary,
   tokenTotal,
 } from "../renderer/analytics.mjs";
@@ -376,4 +378,43 @@ test("reportSummary supports today/7/30/90 ranges and degrades junk to 30", () =
   assert.equal(codex.total, 180);
   assert.deepEqual(codex.breakdown.map((m) => m.name), ["model"]);
   assert.equal(tokenTotal(row("2026-09-17")), 36);
+});
+
+test("report periods use Beijing boundaries and enforce 90-day retention", () => {
+  const midnight = new Date("2026-12-31T16:00:00Z");
+  assert.deepEqual(reportPeriod("month", midnight), { start: "2027-01-01", end: "2027-01-01" });
+  assert.deepEqual(reportPeriod("yesterday", midnight), { start: "2026-12-31", end: "2026-12-31" });
+  const end = todayISO(now);
+  assert.equal(reportPeriod({ start: shiftDate(end, -89), end }, now).end, end);
+  for (const range of [
+    { start: shiftDate(end, -90), end },
+    { start: end, end: shiftDate(end, 1) },
+    { start: "2026-07-05", end: "2026-07-01" },
+    { start: "2026-06-31", end },
+  ]) assert.throws(() => reportPeriod(range, now), RangeError);
+});
+
+test("custom period includes both dates, keeps gaps, and scopes all totals", () => {
+  const range = { start: "2026-08-19", end: "2026-09-16" };
+  const r = reportSummary(snapshot, { range, now });
+  assert.equal(r.range, 29);
+  assert.equal(r.days[0].date, range.start);
+  assert.equal(r.days.at(-1).date, range.end);
+  assert.equal(r.total, 234);
+  assert.equal(r.activeDays, 4);
+  assert.equal(r.breakdown[0].last, "2026-09-16");
+  assert.equal(reportSummary(snapshot, { range, client: "codex", includeCache: false, now }).total, 39);
+  assert.equal(reportSummary(snapshot, { range: "yesterday", now }).total, 126);
+});
+
+test("trend uses recorded field values and attributes a model across tools", () => {
+  const records = {rows: [...snapshot.rows, row("2026-09-17", "claude", 50)]};
+  const r = reportSummary(records, { now, range: 7, includeCache: false });
+  const trend = reportTrend(r, "input", "model");
+  assert.equal(trend.total, 70);
+  assert.equal(trend.days.at(-2).known, false);
+  assert.deepEqual(trend.tools.map(t => t.tokens), [50, 20]);
+  assert.equal(reportTrend(r, "cache_read").total, 80);
+  assert.equal(reportTrend(r, "total", "model").total, 79);
+  assert.equal(r.total, 182);
 });
