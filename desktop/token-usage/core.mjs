@@ -2,15 +2,20 @@ import { DEFAULT_CLIENTS } from "./renderer/source-catalog.mjs";
 import { safeAvatarUrl } from "./renderer/profile.mjs";
 import {
   CLIENTS,
-  sourceNote,
   todayISO,
   shiftDate,
   normalizeLocalSnapshot,
   uploadPayload,
+  uploadNote,
+  parseCapabilities,
   uploadBatchSummary,
 } from "./renderer/analytics.mjs";
 import { randomBytes, createHash } from "node:crypto";
 export const DEFAULT_SITE = "https://changzhouai.club";
+// 服务端支持来源列表的缓存：成功结果 6 小时内复用；失败（旧服务端 404、超时、格式不对）10 分钟后再试。
+export const CAPABILITIES_TTL_MS = 6 * 60 * 60_000;
+export const CAPABILITIES_RETRY_MS = 10 * 60_000;
+export const CAPABILITIES_TIMEOUT_MS = 5_000;
 export function siteOrigin(raw) {
   const u = new URL(raw);
   if (
@@ -189,6 +194,40 @@ export class UsageController {
     this.generation = 0;
     this.lastAttempt = 0;
     this.resumeRequested = false;
+    this.capabilities = null;
+  }
+  /// 服务端支持的上传来源；拿不到时返回 null，由 uploadPayload 退回内置 UPLOAD_CLIENTS。
+  async uploadCapabilities(now = Date.now()) {
+    const site = this.settings.site;
+    const cached = this.capabilities;
+    if (
+      cached?.site === site &&
+      now - cached.fetchedAt <
+        (cached.clients ? CAPABILITIES_TTL_MS : CAPABILITIES_RETRY_MS)
+    )
+      return cached.clients;
+    let clients = null;
+    let timer;
+    try {
+      const data = await Promise.race([
+        this.api(site, "/api/token-usage/capabilities", null, undefined, "GET"),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("capabilities timeout")),
+            CAPABILITIES_TIMEOUT_MS,
+          );
+          timer.unref?.();
+        }),
+      ]);
+      clients = parseCapabilities(data);
+    } catch {
+      /* 旧服务端（404）、网络失败或超时：退回内置清单。 */
+    } finally {
+      clearTimeout(timer);
+    }
+    if (site === this.settings.site)
+      this.capabilities = { site, clients, fetchedAt: now };
+    return clients;
   }
   state() {
     return {
@@ -460,8 +499,13 @@ export class UsageController {
         return;
       }
       this.stage = "uploading";
-      // 社区榜单只识别已登记来源；新增来源留在本机，避免整包被服务端拒绝。
-      const { payload, omitted } = uploadPayload(snapshot);
+      // 只上传本机目录与服务端都支持的来源；其余留在本机，避免整包被服务端拒绝。
+      const serverClients = await this.uploadCapabilities();
+      if (generation !== this.generation) return;
+      const { payload, omitted, unsupported } = uploadPayload(
+        snapshot,
+        serverClients,
+      );
       uploadPayloadRef = payload;
       // 即使过滤后没有可上传的记录也照常提交：服务端按设备整份替换，空快照才能清掉此前上传的数据。
       this.message = "本机统计已保存，正在上传社区…";
@@ -482,9 +526,7 @@ export class UsageController {
       this.settings.pendingUpload = false;
       this.uploadError = null;
       this.stage = "saving-upload";
-      this.message = omitted.length
-        ? `读取与上传均已完成。${sourceNote(omitted)} 暂无社区榜单，仅在本机统计。`
-        : "读取与上传均已完成。";
+      this.message = `读取与上传均已完成。${uploadNote({ omitted, unsupported })}`;
       await this.persist();
     } catch (e) {
       if (generation === this.generation) {
@@ -510,6 +552,9 @@ export class UsageController {
           await this.persist();
         } else {
           if (this.stage === "uploading") {
+            // 支持列表可能已过期：下次同步重新拉取，再按最新列表过滤。
+            const unsupportedSource = e.code === "unsupported_source";
+            if (unsupportedSource) this.capabilities = null;
             const client = e.client || e.diagnostic?.client || null;
             const clients = Array.isArray(e.clients) && e.clients.length
               ? e.clients
@@ -527,6 +572,9 @@ export class UsageController {
               suggestion:
                 e.suggestion ||
                 e.diagnostic?.suggestion ||
+                (unsupportedSource
+                  ? "社区服务端暂不支持部分来源，已刷新支持列表；点击「重新同步」后不支持的来源将仅在本机统计。"
+                  : null) ||
                 (e.status === 0 || !e.status
                   ? "请检查网络连接或代理设置后点击「重新同步」。"
                   : client || e.date || e.field

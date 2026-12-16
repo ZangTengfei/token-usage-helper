@@ -7,16 +7,48 @@ export const FIELDS = [
   "cache_write",
   "reasoning",
 ];
-/// 上传载荷：去掉小时数据与新增来源，避免服务端整包拒绝；本机快照不受影响。
-export function uploadPayload(snapshot) {
+/// 解析 `GET /api/token-usage/capabilities` 返回的服务端支持来源；格式不对时返回 null，由调用方退回内置清单。
+export function parseCapabilities(data) {
+  const clients = data?.clients;
+  if (
+    !Array.isArray(clients) ||
+    !clients.length ||
+    !clients.every((id) => typeof id === "string" && id.trim())
+  )
+    return null;
+  return [...new Set(clients.map((id) => id.trim()))];
+}
+/// 可上传来源 = 本机目录标为 upload 的来源 ∩ 服务端支持列表；拿不到服务端列表时用内置 UPLOAD_CLIENTS。
+export function uploadClients(serverClients = null) {
+  return Array.isArray(serverClients)
+    ? UPLOAD_CLIENTS.filter((id) => serverClients.includes(id))
+    : [...UPLOAD_CLIENTS];
+}
+/// 上传载荷：去掉小时数据与不可上传的来源，避免服务端整包拒绝；本机快照不受影响。
+/// omitted：本机目录尚未开放上传（暂无社区榜单）；unsupported：本机已开放但服务端暂不支持。
+export function uploadPayload(snapshot, serverClients = null) {
   const { hours: _hours, ...rest } = snapshot;
-  const rows = rest.rows.filter((row) => UPLOAD_CLIENTS.includes(row.client));
+  const allowed = uploadClients(serverClients);
+  const rows = rest.rows.filter((row) => allowed.includes(row.client));
+  const present = (id) => rest.rows.some((row) => row.client === id);
   const omitted = Object.keys(CLIENTS).filter(
-    (id) =>
-      !UPLOAD_CLIENTS.includes(id) &&
-      rest.rows.some((row) => row.client === id),
+    (id) => !UPLOAD_CLIENTS.includes(id) && present(id),
   );
-  return { payload: { ...rest, rows }, omitted };
+  const unsupported = UPLOAD_CLIENTS.filter(
+    (id) => !allowed.includes(id) && present(id),
+  );
+  return { payload: { ...rest, rows }, omitted, unsupported };
+}
+/// 同步完成后的提示：区分「暂无社区榜单」与「服务端暂不支持」，后者逐个点名。
+export function uploadNote({ omitted = [], unsupported = [] } = {}) {
+  const parts = [];
+  if (unsupported.length)
+    parts.push(
+      `社区服务端暂不支持 ${unsupported.map((id) => CLIENTS[id] || id).join("、")}，这些来源仅在本机统计。`,
+    );
+  if (omitted.length)
+    parts.push(`${sourceNote(omitted)} 暂无社区榜单，仅在本机统计。`);
+  return parts.join("");
 }
 /// 提示文案里的来源列表：最多点名 3 个，其余折叠为数量。
 export function sourceNote(ids) {

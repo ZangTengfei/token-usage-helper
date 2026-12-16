@@ -123,26 +123,33 @@ impl Snapshot {
                 .is_some_and(|d| d >= window_start.as_str() && d <= window_end.as_str())
         });
     }
-    /// 上传快照只带社区榜单已支持的来源（sources.json `upload: true`）：
-    /// 小时数据与新增来源仍完整保留在本机，不影响总览与报表。
-    pub fn for_upload(&self) -> Self {
+    /// 上传快照只带 `allowed`（见 [`upload_clients`]）中的来源：
+    /// 小时数据与不可上传的来源仍完整保留在本机，不影响总览与报表。
+    pub fn for_upload(&self, allowed: &[&str]) -> Self {
         let mut upload = self.clone();
         upload.hours.clear();
         upload
             .rows
-            .retain(|row| UPLOAD_CLIENTS.contains(&row.client.as_str()));
+            .retain(|row| allowed.contains(&row.client.as_str()));
         upload
     }
 
-    /// 被剥离出上传快照的来源（社区榜单尚未支持），按来源清单顺序去重。
-    pub fn upload_omitted_clients(&self) -> Vec<&'static str> {
-        CLIENTS
-            .iter()
-            .filter(|id| {
-                !UPLOAD_CLIENTS.contains(id) && self.rows.iter().any(|row| &row.client == *id)
-            })
-            .copied()
-            .collect()
+    /// 被剥离出上传快照的来源，按来源清单顺序去重：
+    /// `local` 为本机目录尚未开放上传的来源，`unsupported` 为本机已开放但服务端暂不支持的来源。
+    pub fn upload_omitted_clients(&self, allowed: &[&str]) -> UploadOmitted {
+        let present = |id: &str| self.rows.iter().any(|row| row.client == id);
+        UploadOmitted {
+            local: CLIENTS
+                .iter()
+                .copied()
+                .filter(|id| !UPLOAD_CLIENTS.contains(id) && present(*id))
+                .collect(),
+            unsupported: UPLOAD_CLIENTS
+                .iter()
+                .copied()
+                .filter(|id| !allowed.contains(id) && present(*id))
+                .collect(),
+        }
     }
     pub fn upload_batch_summary(&self) -> Value {
         let mut clients = BTreeSet::new();
@@ -565,6 +572,69 @@ pub fn normalize_graph(graph: Value) -> Result<Snapshot, String> {
 }
 
 /// 来源的中文展示名，供上传提示使用；未知来源原样返回 id。
+/// 服务端支持来源列表的缓存：成功结果 6 小时内复用；失败（旧服务端 404、超时、格式不对）10 分钟后再试。
+pub const CAPABILITIES_TTL_SECS: i64 = 6 * 3600;
+pub const CAPABILITIES_RETRY_SECS: i64 = 10 * 60;
+pub fn capabilities_fresh(has_clients: bool, age_secs: i64) -> bool {
+    (0..if has_clients {
+        CAPABILITIES_TTL_SECS
+    } else {
+        CAPABILITIES_RETRY_SECS
+    })
+        .contains(&age_secs)
+}
+/// 解析 `GET /api/token-usage/capabilities` 的 `clients`；格式不对（缺失、空数组、含非字符串）返回 None。
+pub fn parse_capabilities(value: &Value) -> Option<Vec<String>> {
+    let list = value.get("clients")?.as_array()?;
+    if list.is_empty() {
+        return None;
+    }
+    let mut clients: Vec<String> = Vec::new();
+    for item in list {
+        let id = item.as_str()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        if !clients.iter().any(|c| c == id) {
+            clients.push(id.to_string());
+        }
+    }
+    Some(clients)
+}
+/// 可上传来源 = 本机目录标为 upload 的来源 ∩ 服务端支持列表；拿不到服务端列表时退回内置 UPLOAD_CLIENTS。
+pub fn upload_clients(server: Option<&[String]>) -> Vec<&'static str> {
+    UPLOAD_CLIENTS
+        .iter()
+        .copied()
+        .filter(|id| server.is_none_or(|list| list.iter().any(|s| s.as_str() == *id)))
+        .collect()
+}
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UploadOmitted {
+    pub local: Vec<&'static str>,
+    pub unsupported: Vec<&'static str>,
+}
+/// 同步完成后的提示：区分「服务端暂不支持」（逐个点名）与「暂无社区榜单」（最多点名 3 个）。
+pub fn upload_note(omitted: &UploadOmitted) -> String {
+    let mut note = String::new();
+    if !omitted.unsupported.is_empty() {
+        let names: Vec<&str> = omitted.unsupported.iter().map(|id| client_label(id)).collect();
+        note.push_str(&format!(
+            "社区服务端暂不支持 {}，这些来源仅在本机统计。",
+            names.join("、")
+        ));
+    }
+    if !omitted.local.is_empty() {
+        let names: Vec<&str> = omitted.local.iter().take(3).map(|id| client_label(id)).collect();
+        let list = if omitted.local.len() > 3 {
+            format!("{} 等 {} 个来源", names.join("、"), omitted.local.len())
+        } else {
+            names.join("、")
+        };
+        note.push_str(&format!("{list} 暂无社区榜单，仅在本机统计。"));
+    }
+    note
+}
 pub fn client_label(id: &str) -> &str {
     CLIENT_LABELS
         .iter()
@@ -749,26 +819,97 @@ mod tests {
         )]);
         assert!(stale.validate().is_err());
     }
-    #[test]
-    fn for_upload_keeps_only_sources_supported_by_community() {
-        let mut s = normalize_graph(graph("codex")).unwrap();
-        let mut penguin = s.rows[0].clone();
-        penguin.client = "penguin".into();
-        penguin.model = "penguin-model".into();
-        s.rows.push(penguin);
-        assert!(s.validate().is_ok());
-        let upload = s.for_upload();
-        assert_eq!(upload.rows.len(), 1);
-        assert_eq!(upload.rows[0].client, "codex");
-        // 本机快照完整保留新增来源，供总览与报表使用。
-        assert_eq!(s.rows.len(), 2);
-        assert_eq!(s.upload_omitted_clients(), vec!["penguin"]);
+    fn with_client(mut s: Snapshot, client: &str) -> Snapshot {
+        let mut row = s.rows[0].clone();
+        row.client = client.into();
+        row.model = format!("{client}-model");
+        s.rows.push(row);
+        s
+    }
+    fn server(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
     }
     #[test]
-    fn upload_is_empty_when_every_source_is_not_yet_shared() {
-        let s = normalize_graph(graph("penguin")).unwrap();
-        assert!(s.for_upload().rows.is_empty());
-        assert_eq!(s.upload_omitted_clients(), vec!["penguin"]);
+    fn issue_25_sources_are_open_for_upload() {
+        for id in ["penguin", "stepcode", "minimax", "raccoon", "muse", "commandcode", "mimocode"] {
+            assert!(UPLOAD_CLIENTS.contains(&id), "{id}");
+        }
+    }
+    #[test]
+    fn upload_clients_intersect_catalog_with_server_list() {
+        let list = server(&["penguin", "codex", "future-tool"]);
+        assert_eq!(upload_clients(Some(list.as_slice())), vec!["codex", "penguin"]);
+        // 服务端列表拿不到（旧服务端 404、超时、格式不对）时退回内置清单。
+        assert_eq!(upload_clients(None), UPLOAD_CLIENTS.to_vec());
+    }
+    #[test]
+    fn parse_capabilities_rejects_malformed_responses() {
+        assert_eq!(
+            parse_capabilities(&json!({"clients":["codex"," penguin ","codex"],"collectors":[],"limits":{"rows":1,"days":90}})),
+            Some(server(&["codex", "penguin"]))
+        );
+        assert_eq!(parse_capabilities(&json!({"ok":true})), None);
+        assert_eq!(parse_capabilities(&json!({"clients":[]})), None);
+        assert_eq!(parse_capabilities(&json!({"clients":["codex",1]})), None);
+        assert_eq!(parse_capabilities(&json!({"clients":"codex"})), None);
+        assert_eq!(parse_capabilities(&json!({"error":"not_found"})), None);
+    }
+    #[test]
+    fn capabilities_cache_reuses_success_longer_than_failure() {
+        assert!(capabilities_fresh(true, 0));
+        assert!(capabilities_fresh(true, CAPABILITIES_TTL_SECS - 1));
+        assert!(!capabilities_fresh(true, CAPABILITIES_TTL_SECS));
+        assert!(capabilities_fresh(false, CAPABILITIES_RETRY_SECS - 1));
+        assert!(!capabilities_fresh(false, CAPABILITIES_RETRY_SECS));
+        // 系统时间回拨时不信任缓存。
+        assert!(!capabilities_fresh(true, -1));
+    }
+    #[test]
+    fn for_upload_keeps_only_sources_supported_by_server() {
+        let s = with_client(normalize_graph(graph("codex")).unwrap(), "penguin");
+        assert!(s.validate().is_ok());
+        let list = server(&["codex", "claude"]);
+        let allowed = upload_clients(Some(list.as_slice()));
+        let upload = s.for_upload(&allowed);
+        assert_eq!(upload.rows.len(), 1);
+        assert_eq!(upload.rows[0].client, "codex");
+        // 本机快照完整保留服务端暂不支持的来源，供总览与报表使用。
+        assert_eq!(s.rows.len(), 2);
+        let omitted = s.upload_omitted_clients(&allowed);
+        assert_eq!(omitted, UploadOmitted { local: vec![], unsupported: vec!["penguin"] });
+        assert_eq!(
+            upload_note(&omitted),
+            "社区服务端暂不支持 PenguinHarness，这些来源仅在本机统计。"
+        );
+    }
+    #[test]
+    fn upload_falls_back_to_catalog_when_capabilities_are_unavailable() {
+        // 旧服务端没有 capabilities 接口（404）：按内置清单上传，新来源照常带上。
+        let s = with_client(normalize_graph(graph("codex")).unwrap(), "penguin");
+        let allowed = upload_clients(None);
+        assert_eq!(s.for_upload(&allowed).rows.len(), 2);
+        let omitted = s.upload_omitted_clients(&allowed);
+        assert_eq!(omitted, UploadOmitted::default());
+        assert_eq!(upload_note(&omitted), "");
+    }
+    #[test]
+    fn upload_note_names_every_unsupported_source() {
+        let s = ["stepcode", "minimax", "muse", "mimocode"]
+            .into_iter()
+            .fold(normalize_graph(graph("penguin")).unwrap(), with_client);
+        let list = server(&["codex"]);
+        let allowed = upload_clients(Some(list.as_slice()));
+        assert!(s.for_upload(&allowed).rows.is_empty());
+        let omitted = s.upload_omitted_clients(&allowed);
+        assert_eq!(omitted.unsupported, vec!["penguin", "stepcode", "minimax", "muse", "mimocode"]);
+        assert_eq!(
+            upload_note(&omitted),
+            "社区服务端暂不支持 PenguinHarness、StepCode、MiniMax Code、Muse Code、MiMo Code，这些来源仅在本机统计。"
+        );
+        assert_eq!(
+            upload_note(&UploadOmitted { local: vec!["penguin", "stepcode", "minimax", "raccoon"], unsupported: vec![] }),
+            "PenguinHarness、StepCode、MiniMax Code 等 4 个来源 暂无社区榜单，仅在本机统计。"
+        );
         assert_eq!(client_label("penguin"), "PenguinHarness");
         assert_eq!(client_label("codex"), "Codex");
         assert_eq!(client_label("unknown"), "unknown");
@@ -875,7 +1016,7 @@ mod tests {
             cache_read: 20,
             cache_write: 0,
         }];
-        let upload = s.for_upload();
+        let upload = s.for_upload(&upload_clients(None));
         let serialized = serde_json::to_value(&upload).unwrap();
         assert!(serialized.get("hours").is_none());
         assert_eq!(serialized["rows"].as_array().unwrap().len(), 1);

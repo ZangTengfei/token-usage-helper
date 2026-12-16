@@ -225,8 +225,8 @@ test("resume during a cancelled read queues exactly one fresh sync", async () =>
       ++reads === 1
         ? new Promise((r) => (release = r))
         : Promise.resolve(currentSnapshot()),
-    api: async () => {
-      uploads++;
+    api: async (_site, path) => {
+      if (path === "/api/token-usage/sync") uploads++;
       return { ok: true };
     },
     open: async () => {},

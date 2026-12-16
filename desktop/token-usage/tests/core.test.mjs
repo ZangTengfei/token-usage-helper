@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { UsageController, siteOrigin, summary, request } from "../core.mjs";
+import {
+  UsageController,
+  siteOrigin,
+  summary,
+  request,
+  CAPABILITIES_TTL_MS,
+  CAPABILITIES_RETRY_MS,
+  CAPABILITIES_TIMEOUT_MS,
+} from "../core.mjs";
 import { todayISO } from "../renderer/analytics.mjs";
+import { UPLOAD_CLIENTS } from "../renderer/source-catalog.mjs";
 const id = "11111111-1111-4111-8111-111111111111";
 // 用当天日期，避免写死的日期滑出近 90 天窗口后测试失效。
 const snapshot = {
@@ -200,8 +209,9 @@ test("missing enabled source blocks a partial snapshot; deliberately disabling i
   assert.equal(calls.length, 0);
   await c.setSource({ client: "kimi", enabled: false });
   await c.sync();
-  assert.equal(calls.length, 1);
-  assert.ok(calls[0].body.rows.every((row) => row.client !== "kimi"));
+  const syncs = calls.filter((x) => x.path === "/api/token-usage/sync");
+  assert.equal(syncs.length, 1);
+  assert.ok(syncs[0].body.rows.every((row) => row.client !== "kimi"));
 });
 
 test("source changes cannot race an active read or a pending configuration save", async () => {
@@ -367,15 +377,15 @@ test("sync keeps local hours while omitting hours from /api/token-usage/sync pay
   assert.equal(Object.hasOwn(uploaded, "hours"), false);
   assert.equal(uploaded.rows.length, 1);
 });
-test("sync uploads only community-supported sources and keeps new sources local", async () => {
-  let uploaded;
-  const today = new Date().toISOString().slice(0, 10);
-  const mixed = {
+const SERVER_CLIENTS_WITHOUT_PENGUIN = UPLOAD_CLIENTS.filter((id) => id !== "penguin");
+function penguinSnapshot(withCodex = true) {
+  const today = todayISO();
+  return {
     version: 1,
     collector: "club-usage@1",
     captured_at: new Date().toISOString(),
     rows: [
-      { ...snapshot.rows[0], date: today },
+      ...(withCodex ? [{ ...snapshot.rows[0], date: today }] : []),
       {
         ...snapshot.rows[0],
         date: today,
@@ -384,14 +394,36 @@ test("sync uploads only community-supported sources and keeps new sources local"
       },
     ],
   };
+}
+const penguinSettings = {
+  token: "tok",
+  enabled: true,
+  sources: { codex: true, claude: true, opencode: true, penguin: true },
+};
+test("sync uploads penguin now that the catalog and server both support it", async () => {
+  let uploaded;
   const { c } = fixture({
-    settings: {
-      token: "tok",
-      enabled: true,
-      sources: { codex: true, claude: true, opencode: true, penguin: true },
-    },
-    collect: async () => mixed,
+    settings: penguinSettings,
+    collect: async () => penguinSnapshot(),
     api: async (_site, path, body) => {
+      if (path === "/api/token-usage/capabilities")
+        return { clients: UPLOAD_CLIENTS, collectors: [], limits: { rows: 5000, days: 90 } };
+      if (path === "/api/token-usage/sync") uploaded = body;
+      return { ok: true };
+    },
+  });
+  await c.sync();
+  assert.deepEqual(uploaded.rows.map((r) => r.client), ["codex", "penguin"]);
+  assert.equal(c.state().message, "读取与上传均已完成。");
+});
+test("sync uploads only sources the server supports and names the unsupported ones", async () => {
+  let uploaded;
+  const { c } = fixture({
+    settings: penguinSettings,
+    collect: async () => penguinSnapshot(),
+    api: async (_site, path, body) => {
+      if (path === "/api/token-usage/capabilities")
+        return { clients: [...SERVER_CLIENTS_WITHOUT_PENGUIN, "future-tool"] };
       if (path === "/api/token-usage/sync") uploaded = body;
       return { ok: true };
     },
@@ -399,37 +431,113 @@ test("sync uploads only community-supported sources and keeps new sources local"
   await c.sync();
   assert.equal(uploaded.rows.length, 1);
   assert.equal(uploaded.rows[0].client, "codex");
-  // 本机快照仍保留新增来源，供总览与报表使用。
+  // 本机快照仍保留服务端暂不支持的来源，供总览与报表使用。
   assert.equal(c.state().snapshot.rows.length, 2);
-  assert.match(c.state().message, /PenguinHarness/);
+  assert.match(c.state().message, /社区服务端暂不支持 PenguinHarness/);
+  assert.doesNotMatch(c.state().message, /暂无社区榜单/);
   assert.equal(c.state().pendingUpload, false);
 });
-test("sync uploads an empty snapshot when every recorded source is not yet shared", async () => {
+for (const [name, capabilities] of [
+  ["404 from an older server", async () => {
+    throw Object.assign(new Error("Not Found"), { status: 404 });
+  }],
+  ["a malformed response", async () => ({ ok: true })],
+  ["an empty client list", async () => ({ clients: [] })],
+  ["a timeout", () => new Promise(() => {})],
+]) {
+  test(`capabilities fall back to the built-in UPLOAD_CLIENTS on ${name}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let uploaded;
+    const { c } = fixture({
+      settings: penguinSettings,
+      collect: async () => penguinSnapshot(),
+      api: async (_site, path, body) => {
+        if (path === "/api/token-usage/capabilities") return capabilities();
+        if (path === "/api/token-usage/sync") uploaded = body;
+        return { ok: true };
+      },
+    });
+    const flight = c.sync();
+    for (let i = 0; i < 20 && !uploaded; i++) {
+      await new Promise((r) => setImmediate(r));
+      t.mock.timers.tick(CAPABILITIES_TIMEOUT_MS);
+    }
+    await flight;
+    assert.deepEqual(uploaded.rows.map((r) => r.client), ["codex", "penguin"]);
+    assert.equal(c.capabilities.clients, null);
+  });
+}
+test("capabilities are cached per site and retried sooner after a failure", async () => {
+  let requests = 0;
+  let fail = true;
+  const { c } = fixture({
+    api: async (_site, path) => {
+      if (path !== "/api/token-usage/capabilities") return { ok: true };
+      requests++;
+      if (fail) throw Object.assign(new Error("Not Found"), { status: 404 });
+      return { clients: ["codex"] };
+    },
+  });
+  const t0 = 1_000_000;
+  assert.equal(await c.uploadCapabilities(t0), null);
+  assert.equal(await c.uploadCapabilities(t0 + CAPABILITIES_RETRY_MS - 1), null);
+  assert.equal(requests, 1);
+  fail = false;
+  assert.deepEqual(await c.uploadCapabilities(t0 + CAPABILITIES_RETRY_MS), ["codex"]);
+  assert.equal(requests, 2);
+  const t1 = t0 + CAPABILITIES_RETRY_MS;
+  assert.deepEqual(await c.uploadCapabilities(t1 + CAPABILITIES_TTL_MS - 1), ["codex"]);
+  assert.equal(requests, 2);
+  await c.uploadCapabilities(t1 + CAPABILITIES_TTL_MS);
+  assert.equal(requests, 3);
+  // 换站点后不复用上一个站点的列表。
+  c.settings.site = "http://localhost:3108";
+  await c.uploadCapabilities(t1 + CAPABILITIES_TTL_MS);
+  assert.equal(requests, 4);
+});
+test("unsupported_source rejection drops the cached capabilities so the next sync refetches", async () => {
+  let capabilityRequests = 0;
+  let reject = true;
+  let uploaded;
+  const { c } = fixture({
+    settings: penguinSettings,
+    collect: async () => penguinSnapshot(),
+    api: async (_site, path, body) => {
+      if (path === "/api/token-usage/capabilities") {
+        capabilityRequests++;
+        return { clients: capabilityRequests === 1 ? UPLOAD_CLIENTS : SERVER_CLIENTS_WITHOUT_PENGUIN };
+      }
+      if (reject)
+        throw Object.assign(new Error("不支持的来源"), {
+          status: 400,
+          code: "unsupported_source",
+          clients: ["penguin"],
+        });
+      uploaded = body;
+      return { ok: true };
+    },
+  });
+  await c.sync();
+  assert.equal(c.state().pendingUpload, true);
+  assert.equal(c.state().uploadError.serverCode, "unsupported_source");
+  assert.match(c.state().uploadError.suggestion, /暂不支持/);
+  assert.equal(c.capabilities, null);
+  reject = false;
+  await c.sync();
+  assert.equal(capabilityRequests, 2);
+  assert.deepEqual(uploaded.rows.map((r) => r.client), ["codex"]);
+  assert.match(c.state().message, /社区服务端暂不支持 PenguinHarness/);
+});
+test("sync uploads an empty snapshot when every recorded source is unsupported by the server", async () => {
   // 服务端按设备整份替换；空快照用于清掉此前上传、现已不再记录的来源。
   let uploads = 0;
   let uploaded;
-  const today = new Date().toISOString().slice(0, 10);
-  const only = {
-    version: 1,
-    collector: "club-usage@1",
-    captured_at: new Date().toISOString(),
-    rows: [
-      {
-        ...snapshot.rows[0],
-        date: today,
-        client: "penguin",
-        model: "penguin-model",
-      },
-    ],
-  };
   const { c } = fixture({
-    settings: {
-      token: "tok",
-      enabled: true,
-      sources: { codex: true, claude: true, opencode: true, penguin: true },
-    },
-    collect: async () => only,
+    settings: penguinSettings,
+    collect: async () => penguinSnapshot(false),
     api: async (_site, path, body) => {
+      if (path === "/api/token-usage/capabilities")
+        return { clients: SERVER_CLIENTS_WITHOUT_PENGUIN };
       if (path === "/api/token-usage/sync") {
         uploads++;
         uploaded = body;
@@ -441,7 +549,7 @@ test("sync uploads an empty snapshot when every recorded source is not yet share
   assert.equal(uploads, 1);
   assert.deepEqual(uploaded.rows, []);
   assert.equal(c.state().pendingUpload, false);
-  assert.match(c.state().message, /暂无社区榜单/);
+  assert.match(c.state().message, /社区服务端暂不支持 PenguinHarness/);
   assert.equal(c.state().snapshot.rows.length, 1);
 });
 
