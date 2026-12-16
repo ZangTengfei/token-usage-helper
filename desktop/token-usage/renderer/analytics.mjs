@@ -1,4 +1,4 @@
-import { CLIENTS } from "./source-catalog.mjs";
+import { CLIENTS, UPLOAD_CLIENTS } from "./source-catalog.mjs";
 export { CLIENTS };
 export const FIELDS = [
   "input",
@@ -7,6 +7,24 @@ export const FIELDS = [
   "cache_write",
   "reasoning",
 ];
+/// 上传载荷：去掉小时数据与新增来源，避免服务端整包拒绝；本机快照不受影响。
+export function uploadPayload(snapshot) {
+  const { hours: _hours, ...rest } = snapshot;
+  const rows = rest.rows.filter((row) => UPLOAD_CLIENTS.includes(row.client));
+  const omitted = Object.keys(CLIENTS).filter(
+    (id) =>
+      !UPLOAD_CLIENTS.includes(id) &&
+      rest.rows.some((row) => row.client === id),
+  );
+  return { payload: { ...rest, rows }, omitted };
+}
+/// 提示文案里的来源列表：最多点名 3 个，其余折叠为数量。
+export function sourceNote(ids) {
+  const names = ids.slice(0, 3).map((id) => CLIENTS[id]);
+  return ids.length > 3
+    ? `${names.join("、")} 等 ${ids.length} 个来源`
+    : names.join("、");
+}
 export const HOUR_RE = /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):00$/;
 export function todayISO(now = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
@@ -29,44 +47,171 @@ export function tokenTotal(row, includeCache = true) {
     (includeCache ? row.cache_read + row.cache_write : 0)
   );
 }
+function validationError(reason, diagnostic = {}) {
+  const parts = [];
+  if (diagnostic.client)
+    parts.push(`统计来源：${CLIENTS[diagnostic.client] || diagnostic.client}`);
+  if (diagnostic.date) parts.push(`异常日期：${diagnostic.date}`);
+  if (diagnostic.field) parts.push(`异常字段：${diagnostic.field}`);
+  parts.push(reason);
+  return Object.assign(new Error(parts.join(" · ")), {
+    diagnostic: {
+      client: diagnostic.client || null,
+      clientLabel: diagnostic.client
+        ? CLIENTS[diagnostic.client] || diagnostic.client
+        : null,
+      date: diagnostic.date || null,
+      field: diagnostic.field || null,
+      reason,
+      suggestion: diagnostic.suggestion || "请检查对应工具的原始记录后重新读取。",
+    },
+  });
+}
+
+export function uploadBatchSummary(payload) {
+  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+  const clients = [];
+  let minDate = null;
+  let maxDate = null;
+  for (const r of rows) {
+    if (r?.client && !clients.includes(r.client)) clients.push(r.client);
+    if (r?.date) {
+      if (!minDate || r.date < minDate) minDate = r.date;
+      if (!maxDate || r.date > maxDate) maxDate = r.date;
+    }
+  }
+  return {
+    rows: rows.length,
+    clients,
+    minDate,
+    maxDate,
+    collector: payload?.collector || null,
+  };
+}
+
 export function normalizeLocalSnapshot(value, now = new Date()) {
-  if (!value || !Array.isArray(value.rows) || value.rows.length > 5000)
-    throw new Error("本机统计格式不正确，请重新读取。");
+  if (!value || !Array.isArray(value.rows))
+    throw validationError("缺少每日模型统计列表。", {
+      field: "rows",
+      suggestion: "请重新读取本机记录。",
+    });
+  if (value.rows.length > 5000)
+    throw validationError(
+      `每日模型统计共 ${value.rows.length} 条，超过单次上限 5000 条。`,
+      {
+        field: "rows",
+        suggestion: "请减少启用的统计来源后重试。",
+      },
+    );
   const today = todayISO(now),
     start = shiftDate(today, -89),
     keys = new Set();
   const rows = value.rows.map((row) => {
+    const client = typeof row?.client === "string" ? row.client : null;
+    const date = typeof row?.date === "string" ? row.date : null;
+    if (!client || !Object.hasOwn(CLIENTS, client))
+      throw validationError(`未识别的统计来源：${String(row?.client)}。`, {
+        client: client || undefined,
+        date: date || undefined,
+        field: "client",
+        suggestion: "请更新工具并重新采集。",
+      });
     if (
-      typeof row.date !== "string" ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(row.date) ||
-      !Number.isFinite(Date.parse(row.date)) ||
-      new Date(row.date).toISOString().slice(0, 10) !== row.date ||
-      row.date < start ||
-      row.date > today ||
-      !Object.hasOwn(CLIENTS, row.client) ||
+      !date ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      !Number.isFinite(Date.parse(date)) ||
+      new Date(date).toISOString().slice(0, 10) !== date
+    )
+      throw validationError(
+        `日期格式无效：${String(row?.date)}（期望 YYYY-MM-DD）。`,
+        {
+          client,
+          date: date || undefined,
+          field: "date",
+          suggestion: "检查原始统计记录中的日期字段。",
+        },
+      );
+    if (date > today)
+      throw validationError(`统计日期 ${date} 超过当前日期 ${today}。`, {
+        client,
+        date,
+        field: "date",
+        suggestion: "检查本机系统时间及原始统计记录。",
+      });
+    if (date < start)
+      throw validationError(
+        `统计日期 ${date} 早于近 90 天窗口起始日期 ${start}。`,
+        {
+          client,
+          date,
+          field: "date",
+          suggestion: "请重新读取本机记录以裁剪过期数据。",
+        },
+      );
+    if (
       typeof row.model !== "string" ||
       !row.model.trim() ||
       row.model.length > 120
     )
-      throw new Error("本机统计包含无效日期、工具或模型。");
-    const clean = { date: row.date, client: row.client, model: row.model };
+      throw validationError(
+        typeof row.model !== "string" || !row.model.trim()
+          ? "模型名称为空。"
+          : `模型名称长度超过 120 字符限制（当前 ${row.model.length}）。`,
+        {
+          client,
+          date,
+          field: "model",
+          suggestion: "检查对应工具的模型名称记录。",
+        },
+      );
+    const clean = { date, client, model: row.model };
     for (const f of FIELDS) {
       if (!Number.isSafeInteger(row[f]) || row[f] < 0 || row[f] > 1e12)
-        throw new Error("本机统计包含异常用量。");
+        throw validationError(
+          `期望 0 到 1000000000000 的非负整数，实际值为 ${String(row[f])}。`,
+          {
+            client,
+            date,
+            field: f,
+            suggestion: "检查对应工具的原始日志用量数值。",
+          },
+        );
       clean[f] = row[f];
     }
     if (row.unavailable !== undefined) {
-      if (!Array.isArray(row.unavailable) || row.unavailable.length > FIELDS.length || row.unavailable.some(f => !FIELDS.includes(f)) || new Set(row.unavailable).size !== row.unavailable.length)
-        throw new Error("缺失分项标记无效。");
+      if (
+        !Array.isArray(row.unavailable) ||
+        row.unavailable.length > FIELDS.length ||
+        row.unavailable.some((f) => !FIELDS.includes(f)) ||
+        new Set(row.unavailable).size !== row.unavailable.length
+      )
+        throw validationError("缺失分项标记无效或存在重复项。", {
+          client,
+          date,
+          field: "unavailable",
+          suggestion: "请重新读取本机记录。",
+        });
       if (row.unavailable.length) clean.unavailable = [...row.unavailable];
     }
     const key = JSON.stringify([clean.date, clean.client, clean.model]);
-    if (keys.has(key)) throw new Error("本机统计包含重复记录。");
+    if (keys.has(key))
+      throw validationError(
+        `存在重复统计记录（${clean.date} · ${clean.model}）。`,
+        {
+          client,
+          date,
+          field: "date, client, model",
+          suggestion: "请重新读取本机记录以重新聚合。",
+        },
+      );
     keys.add(key);
     return clean;
   });
   if (rows.reduce((n, r) => n + tokenTotal(r), 0) > 1e12)
-    throw new Error("用量超出当前统计范围。");
+    throw validationError("近 90 天 Token 总量超出内测上限 1000000000000。", {
+      field: "total",
+      suggestion: "请检查是否存在异常大额记录或减少统计来源。",
+    });
   // 小时数据可选；条目校验与 Rust 侧 model.rs::HourRow 同口径（仅最近 48 小时）。
   let hours;
   if (value.hours !== undefined) {

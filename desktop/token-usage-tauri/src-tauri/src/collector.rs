@@ -561,7 +561,7 @@ pub(crate) async fn collect_with_options(
         hours: model::merge_hours(collected_hours),
         rows,
     };
-    snapshot.validate()?;
+    // 校验由调用方（Store::sync）完成，以便保留结构化的出错位置。
     Ok(snapshot)
 }
 

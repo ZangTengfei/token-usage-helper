@@ -3,180 +3,210 @@
     "id": "codex",
     "label": "Codex",
     "adapter": "tokscale",
-    "defaultEnabled": true
+    "defaultEnabled": true,
+    "upload": true
   },
   {
     "id": "claude",
     "label": "Claude Code",
     "adapter": "tokscale",
-    "defaultEnabled": true
+    "defaultEnabled": true,
+    "upload": true
   },
   {
     "id": "opencode",
     "label": "OpenCode",
     "adapter": "tokscale",
-    "defaultEnabled": true
+    "defaultEnabled": true,
+    "upload": true
   },
   {
     "id": "gemini",
     "label": "Gemini CLI",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "kimi",
     "label": "Kimi CLI",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "qwen",
     "label": "Qwen CLI",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "openclaw",
     "label": "OpenClaw",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "dsh",
     "label": "DeepSeek Harness",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "cline",
     "label": "Cline",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "roocode",
     "label": "Roo Code",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "kilocode",
     "label": "Kilo",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "copilot",
     "label": "GitHub Copilot CLI",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "hermes",
     "label": "Hermes Agent",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "pi",
     "label": "Pi",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "goose",
     "label": "Goose",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "droid",
     "label": "Droid",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "workbuddy",
     "label": "WorkBuddy",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "zcode",
     "label": "ZCode",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "teleagent",
     "label": "TeleAgent",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "qoder",
     "label": "Qoder / QoderCN",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "kiro",
     "label": "Kiro CLI",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "penguin",
     "label": "PenguinHarness",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": false
   },
   {
     "id": "stepcode",
     "label": "StepCode",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": false
   },
   {
     "id": "minimax",
     "label": "MiniMax Code",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": false
   },
   {
     "id": "raccoon",
     "label": "商汤小浣熊",
     "adapter": "local-v1",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": false
   },
   {
     "id": "antigravity",
     "label": "Antigravity",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   },
   {
     "id": "muse",
     "label": "Muse Code",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": false
   },
   {
     "id": "commandcode",
     "label": "Command Code",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": false
   },
   {
     "id": "mimocode",
     "label": "MiMo Code",
     "adapter": "tokscale",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": false
   },
   {
     "id": "cursor",
     "label": "Cursor",
     "adapter": "csv",
-    "defaultEnabled": false
+    "defaultEnabled": false,
+    "upload": true
   }
 ]

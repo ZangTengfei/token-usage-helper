@@ -2,9 +2,12 @@ import { DEFAULT_CLIENTS } from "./renderer/source-catalog.mjs";
 import { safeAvatarUrl } from "./renderer/profile.mjs";
 import {
   CLIENTS,
+  sourceNote,
   todayISO,
   shiftDate,
   normalizeLocalSnapshot,
+  uploadPayload,
+  uploadBatchSummary,
 } from "./renderer/analytics.mjs";
 import { randomBytes, createHash } from "node:crypto";
 export const DEFAULT_SITE = "https://changzhouai.club";
@@ -86,17 +89,70 @@ export async function request(
       cause: err,
     });
   }
+  let headerRequestId = null;
+  for (const name of [
+    "x-request-id",
+    "x-vercel-id",
+    "cf-ray",
+    "x-trace-id",
+    "x-amzn-requestid",
+  ]) {
+    const v = response.headers?.get?.(name);
+    if (v && v.trim()) {
+      headerRequestId = v.trim();
+      break;
+    }
+  }
   let data;
   try {
     data = await response.json();
   } catch {
-    throw new Error("社区服务暂未就绪，请稍后重试。");
+    throw Object.assign(new Error("社区服务暂未就绪，请稍后重试。"), {
+      status: response.status,
+      code: "INVALID_RESPONSE",
+      requestId: headerRequestId,
+    });
   }
-  if (!response.ok)
+  if (!response.ok) {
+    // 与 Rust parse_api_error 保持一致：依次查找顶层、details/detail 与 errors[0]。
+    const detail = data?.details || data?.detail || {};
+    const firstError = Array.isArray(data?.errors) ? data.errors[0] : null;
+    const pick = (...keys) => {
+      for (const src of [data, detail, firstError]) {
+        for (const k of keys) {
+          if (typeof src?.[k] === "string" && src[k].trim())
+            return src[k].trim().slice(0, 300);
+        }
+      }
+      return null;
+    };
+    const client = pick("client", "source", "tool");
+    const rawClients = Array.isArray(data?.clients)
+      ? data.clients
+      : Array.isArray(detail?.clients)
+        ? detail.clients
+        : Array.isArray(data?.sources)
+          ? data.sources
+          : [];
+    const clients = rawClients
+      .filter((s) => typeof s === "string" && s.trim())
+      .map((s) => s.trim());
+    if (client && !clients.includes(client)) clients.unshift(client);
     throw Object.assign(
-      new Error(data.message || "暂时无法连接社区，请稍后重试。"),
-      { status: response.status },
+      new Error(pick("message", "error_description", "errorMessage") || "暂时无法连接社区，请稍后重试。"),
+      {
+        status: response.status,
+        code: pick("code", "errorCode", "error"),
+        requestId: pick("requestId", "request_id", "traceId", "trace_id") || headerRequestId,
+        client,
+        clients,
+        date: pick("date", "day"),
+        field: pick("field", "column"),
+        reason: pick("reason"),
+        suggestion: pick("suggestion", "hint"),
+      },
     );
+  }
   return data;
 }
 export class UsageController {
@@ -129,6 +185,7 @@ export class UsageController {
     this.busy = false;
     this.polling = false;
     this.message = "";
+    this.uploadError = null;
     this.generation = 0;
     this.lastAttempt = 0;
     this.resumeRequested = false;
@@ -142,6 +199,7 @@ export class UsageController {
       enabled: this.settings.enabled,
       busy: this.busy,
       message: this.message,
+      uploadError: this.uploadError,
       lastSyncedAt: this.settings.lastSyncedAt || null,
       summary: this.settings.summary || null,
       snapshot: this.settings.snapshot || null,
@@ -331,8 +389,10 @@ export class UsageController {
     this.lastAttempt = Date.now();
     this.stage = "reading";
     this.message = "正在读取本机记录…";
+    this.uploadError = null;
     this.emit();
     let sourceReadComplete = false;
+    let uploadPayloadRef = null;
     try {
       const clients = Object.keys(CLIENTS).filter(
         (id) => this.settings.sources[id],
@@ -400,22 +460,31 @@ export class UsageController {
         return;
       }
       this.stage = "uploading";
+      // 社区榜单只识别已登记来源；新增来源留在本机，避免整包被服务端拒绝。
+      const { payload, omitted } = uploadPayload(snapshot);
+      uploadPayloadRef = payload;
+      // 即使过滤后没有可上传的记录也照常提交：服务端按设备整份替换，空快照才能清掉此前上传的数据。
       this.message = "本机统计已保存，正在上传社区…";
       this.emit();
-      const { hours: _hours, ...uploadSnapshot } = snapshot;
       const result = await this.api(
         this.settings.site,
         "/api/token-usage/sync",
-        uploadSnapshot,
+        payload,
         token,
       );
       if (result.ok !== true)
-        throw new Error("社区尚未确认同步成功，请稍后重试。");
+        throw Object.assign(
+          new Error("社区尚未确认同步成功，请稍后重试。"),
+          { status: 200, code: "UNCONFIRMED_SYNC" },
+        );
       if (generation !== this.generation) return;
       this.settings.lastSyncedAt = new Date().toISOString();
       this.settings.pendingUpload = false;
+      this.uploadError = null;
       this.stage = "saving-upload";
-      this.message = "读取与上传均已完成。";
+      this.message = omitted.length
+        ? `读取与上传均已完成。${sourceNote(omitted)} 暂无社区榜单，仅在本机统计。`
+        : "读取与上传均已完成。";
       await this.persist();
     } catch (e) {
       if (generation === this.generation) {
@@ -435,16 +504,69 @@ export class UsageController {
         }
         if (e.status === 401) {
           this.settings.enabled = false;
+          this.uploadError = null;
           this.message =
             "社区连接已失效，本机统计已保留。请退出账号后重新登录。";
           await this.persist();
-        } else
+        } else {
+          if (this.stage === "uploading") {
+            const client = e.client || e.diagnostic?.client || null;
+            const clients = Array.isArray(e.clients) && e.clients.length
+              ? e.clients
+              : client
+                ? [client]
+                : [];
+            this.uploadError = {
+              title: "本机统计已保存，上传失败",
+              client,
+              clientLabel: client ? CLIENTS[client] || client : null,
+              clients,
+              date: e.date || e.diagnostic?.date || null,
+              field: e.field || e.diagnostic?.field || null,
+              reason: e.reason || e.diagnostic?.reason || e.message,
+              suggestion:
+                e.suggestion ||
+                e.diagnostic?.suggestion ||
+                (e.status === 0 || !e.status
+                  ? "请检查网络连接或代理设置后点击「重新同步」。"
+                  : client || e.date || e.field
+                    ? "请检查对应统计来源的本机记录与系统时间，修复后点击「重新同步」。"
+                    : "服务端未返回具体出错字段。可展开「查看详情」核对失败批次，或「复制诊断信息」反馈排查。"),
+              httpStatus: e.status ?? 0,
+              serverCode: e.code || null,
+              requestId: e.requestId || null,
+              batch: uploadPayloadRef ? uploadBatchSummary(uploadPayloadRef) : null,
+              stage: "uploading",
+              occurredAt: new Date().toISOString(),
+              rawMessage: e.message,
+            };
+          } else if (e.diagnostic) {
+            const d = e.diagnostic;
+            this.uploadError = {
+              title: "本机读取校验失败",
+              client: d.client,
+              clientLabel: d.clientLabel,
+              clients: d.client ? [d.client] : [],
+              date: d.date,
+              field: d.field,
+              reason: d.reason,
+              suggestion: d.suggestion,
+              httpStatus: null,
+              serverCode: "CLIENT_VALIDATION",
+              requestId: null,
+              batch: null,
+              stage: this.stage,
+              occurredAt: new Date().toISOString(),
+              rawMessage: e.message,
+            };
+          }
           this.message =
             this.stage === "saving-upload"
               ? `社区已接收用量，但本机上传状态未保存：${e.message}`
               : this.stage === "uploading"
                 ? `本机统计可查看，上传未完成：${e.message}`
                 : `本机读取未完成：${e.message}`;
+        }
       }
     } finally {
       this.busy = false;
@@ -536,6 +658,7 @@ export class UsageController {
     delete this.settings.avatarUrl;
     delete this.settings.lastSyncedAt;
     this.settings.pendingUpload = Boolean(this.settings.snapshot);
+    this.uploadError = null;
     this.message = "已退出账号，并停止这台电脑上传。";
     await this.persist();
   }

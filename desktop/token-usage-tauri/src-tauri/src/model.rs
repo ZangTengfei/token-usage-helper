@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::source_catalog::CLIENTS;
-use crate::source_catalog::DEFAULT_CLIENTS;
+use crate::source_catalog::{CLIENT_LABELS, DEFAULT_CLIENTS, UPLOAD_CLIENTS};
 pub const SITE: &str = "https://changzhouai.club";
 pub fn now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -123,46 +123,281 @@ impl Snapshot {
                 .is_some_and(|d| d >= window_start.as_str() && d <= window_end.as_str())
         });
     }
+    /// 上传快照只带社区榜单已支持的来源（sources.json `upload: true`）：
+    /// 小时数据与新增来源仍完整保留在本机，不影响总览与报表。
     pub fn for_upload(&self) -> Self {
         let mut upload = self.clone();
         upload.hours.clear();
         upload
+            .rows
+            .retain(|row| UPLOAD_CLIENTS.contains(&row.client.as_str()));
+        upload
     }
-    pub fn validate(&self) -> Result<(), String> {
-        let mut keys = BTreeSet::new();
-        if self.version != 1
-            || ![
-                "tokscale@4.17.0",
-                "tokscale@4.20.1",
-                "tokscale@4.23.1",
-                "club-usage@1",
-            ]
-            .contains(&self.collector.as_str())
-            || self.rows.len() > 5000
-            || self.hours.len() > 48
-            || chrono::DateTime::parse_from_rfc3339(&self.captured_at).is_err()
-        {
-            return Err("本机统计格式无效，请重新读取。".into());
+
+    /// 被剥离出上传快照的来源（社区榜单尚未支持），按来源清单顺序去重。
+    pub fn upload_omitted_clients(&self) -> Vec<&'static str> {
+        CLIENTS
+            .iter()
+            .filter(|id| {
+                !UPLOAD_CLIENTS.contains(id) && self.rows.iter().any(|row| &row.client == *id)
+            })
+            .copied()
+            .collect()
+    }
+    pub fn upload_batch_summary(&self) -> Value {
+        let mut clients = BTreeSet::new();
+        let mut min_date: Option<&str> = None;
+        let mut max_date: Option<&str> = None;
+        for r in &self.rows {
+            clients.insert(r.client.as_str());
+            if min_date.is_none_or(|d| r.date.as_str() < d) {
+                min_date = Some(r.date.as_str());
+            }
+            if max_date.is_none_or(|d| r.date.as_str() > d) {
+                max_date = Some(r.date.as_str());
+            }
         }
+        json!({
+            "rows": self.rows.len(),
+            "clients": clients.into_iter().collect::<Vec<_>>(),
+            "minDate": min_date,
+            "maxDate": max_date,
+            "collector": self.collector,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_detailed().map_err(|issue| issue.summary())
+    }
+
+    pub fn validate_detailed(&self) -> Result<(), ValidationIssue> {
+        if self.version != 1 {
+            return Err(ValidationIssue {
+                client: None,
+                date: None,
+                field: Some("version".into()),
+                model: None,
+                reason: format!("期望版本号为 1，实际值为 {}。", self.version),
+                suggestion: "请更新客户端或重新读取本机记录。".into(),
+            });
+        }
+        if ![
+            "tokscale@4.17.0",
+            "tokscale@4.20.1",
+            "tokscale@4.23.1",
+            "club-usage@1",
+        ]
+        .contains(&self.collector.as_str())
+        {
+            return Err(ValidationIssue {
+                client: None,
+                date: None,
+                field: Some("collector".into()),
+                model: None,
+                reason: format!("不支持的采集器版本：{}。", self.collector),
+                suggestion: "请更新工具并重新采集。".into(),
+            });
+        }
+        if self.rows.len() > 5000 {
+            return Err(ValidationIssue {
+                client: None,
+                date: None,
+                field: Some("rows".into()),
+                model: None,
+                reason: format!("每日模型统计共 {} 条，超过单次上限 5000 条。", self.rows.len()),
+                suggestion: "请减少启用的统计来源后重试。".into(),
+            });
+        }
+        if self.hours.len() > 48 {
+            return Err(ValidationIssue {
+                client: None,
+                date: None,
+                field: Some("hours".into()),
+                model: None,
+                reason: format!("小时统计共 {} 条，超过上限 48 条。", self.hours.len()),
+                suggestion: "请重新读取本机记录。".into(),
+            });
+        }
+        if chrono::DateTime::parse_from_rfc3339(&self.captured_at).is_err() {
+            return Err(ValidationIssue {
+                client: None,
+                date: None,
+                field: Some("captured_at".into()),
+                model: None,
+                reason: format!("采集时间格式无效：{}。", self.captured_at),
+                suggestion: "请检查本机系统时间并重新读取。".into(),
+            });
+        }
+        let first_date = first();
+        let today_date = today().to_string();
+        let mut keys = BTreeSet::new();
         let mut total = 0u64;
         for row in &self.rows {
-            if !row.valid() || !keys.insert((&row.date, &row.client, &row.model)) {
-                return Err("本机统计含无效日期、来源、数量或重复记录。".into());
+            if !CLIENTS.contains(&row.client.as_str()) {
+                return Err(ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("client".into()),
+                    model: None,
+                    reason: format!("未识别的统计来源：{}。", row.client),
+                    suggestion: "请更新工具并重新采集。".into(),
+                });
+            }
+            let parsed_date = NaiveDate::parse_from_str(&row.date, "%Y-%m-%d");
+            if !parsed_date.is_ok_and(|d| d.to_string() == row.date) {
+                return Err(ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("date".into()),
+                    model: None,
+                    reason: format!("日期格式无效：{}（期望 YYYY-MM-DD）。", row.date),
+                    suggestion: "检查原始统计记录中的日期字段。".into(),
+                });
+            }
+            if row.date > today_date {
+                return Err(ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("date".into()),
+                    model: None,
+                    reason: format!("统计日期 {} 超过当前日期 {}。", row.date, today_date),
+                    suggestion: "检查本机系统时间及原始统计记录。".into(),
+                });
+            }
+            if row.date < first_date {
+                return Err(ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("date".into()),
+                    model: None,
+                    reason: format!("统计日期 {} 早于近 90 天窗口起始日期 {}。", row.date, first_date),
+                    suggestion: "请重新读取本机记录以裁剪过期数据。".into(),
+                });
+            }
+            if row.model.trim().is_empty() || row.model.encode_utf16().count() > 120 {
+                return Err(ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("model".into()),
+                    model: None,
+                    reason: if row.model.trim().is_empty() {
+                        "模型名称为空。".into()
+                    } else {
+                        format!("模型名称长度超过 120 字符限制（当前 {}）。", row.model.encode_utf16().count())
+                    },
+                    suggestion: "检查对应工具的模型名称记录。".into(),
+                });
+            }
+            for (field_name, value) in [
+                ("input", row.input),
+                ("output", row.output),
+                ("cache_read", row.cache_read),
+                ("cache_write", row.cache_write),
+                ("reasoning", row.reasoning),
+            ] {
+                if value > 1_000_000_000_000 {
+                    return Err(ValidationIssue {
+                        client: Some(row.client.clone()),
+                        date: Some(row.date.clone()),
+                        field: Some(field_name.into()),
+                        model: Some(row.model.clone()),
+                        reason: format!("期望不超过 1000000000000 的非负整数，实际值为 {}。", value),
+                        suggestion: "检查对应工具的原始日志用量数值。".into(),
+                    });
+                }
+            }
+            if row.unavailable.len() > 5
+                || row.unavailable.iter().any(|f| {
+                    !["input", "output", "cache_read", "cache_write", "reasoning"]
+                        .contains(&f.as_str())
+                })
+                || row.unavailable.iter().collect::<BTreeSet<_>>().len() != row.unavailable.len()
+            {
+                return Err(ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("unavailable".into()),
+                    model: Some(row.model.clone()),
+                    reason: "缺失分项标记无效或存在重复项。".into(),
+                    suggestion: "请重新读取本机记录。".into(),
+                });
+            }
+            if !keys.insert((&row.date, &row.client, &row.model)) {
+                return Err(ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("date, client, model".into()),
+                    model: Some(row.model.clone()),
+                    reason: format!("存在重复统计记录（{} · {}）。", row.date, row.model),
+                    suggestion: "请重新读取本机记录以重新聚合。".into(),
+                });
             }
             total = total
                 .checked_add(row.total())
-                .ok_or("Token 数量超出限制。")?;
+                .ok_or_else(|| ValidationIssue {
+                    client: Some(row.client.clone()),
+                    date: Some(row.date.clone()),
+                    field: Some("total".into()),
+                    model: Some(row.model.clone()),
+                    reason: "Token 累计总量发生溢出。".into(),
+                    suggestion: "检查对应工具的原始日志用量数值。".into(),
+                })?;
         }
         if total > 1_000_000_000_000 {
-            return Err("Token 数量超出内测限制。".into());
+            return Err(ValidationIssue {
+                client: None,
+                date: None,
+                field: Some("total".into()),
+                model: None,
+                reason: format!("近 90 天 Token 总量 {} 超出内测上限 1000000000000。", total),
+                suggestion: "请检查是否存在异常大额记录或减少统计来源。".into(),
+            });
         }
         let mut hour_keys = BTreeSet::new();
         for hour in &self.hours {
             if !hour.valid() || !hour_keys.insert(hour.hour.clone()) {
-                return Err("本机统计的小时数据无效。".into());
+                return Err(ValidationIssue {
+                    client: hour.clients.first().cloned(),
+                    date: hour.hour.get(..10).map(str::to_string),
+                    field: Some("hours".into()),
+                    model: None,
+                    reason: format!("小时统计记录无效或重复：{}。", hour.hour),
+                    suggestion: "请重新读取本机记录。".into(),
+                });
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ValidationIssue {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub reason: String,
+    pub suggestion: String,
+}
+
+impl ValidationIssue {
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(c) = &self.client {
+            parts.push(format!("统计来源：{}", client_label(c)));
+        }
+        if let Some(d) = &self.date {
+            parts.push(format!("异常日期：{}", d));
+        }
+        if let Some(f) = &self.field {
+            parts.push(format!("异常字段：{}", f));
+        }
+        parts.push(self.reason.clone());
+        parts.join(" · ")
     }
 }
 
@@ -327,6 +562,15 @@ pub fn normalize_graph(graph: Value) -> Result<Snapshot, String> {
     };
     snapshot.validate()?;
     Ok(snapshot)
+}
+
+/// 来源的中文展示名，供上传提示使用；未知来源原样返回 id。
+pub fn client_label(id: &str) -> &str {
+    CLIENT_LABELS
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, label)| *label)
+        .unwrap_or(id)
 }
 
 pub fn validate_site(value: &str) -> Result<String, String> {
@@ -505,6 +749,30 @@ mod tests {
         )]);
         assert!(stale.validate().is_err());
     }
+    #[test]
+    fn for_upload_keeps_only_sources_supported_by_community() {
+        let mut s = normalize_graph(graph("codex")).unwrap();
+        let mut penguin = s.rows[0].clone();
+        penguin.client = "penguin".into();
+        penguin.model = "penguin-model".into();
+        s.rows.push(penguin);
+        assert!(s.validate().is_ok());
+        let upload = s.for_upload();
+        assert_eq!(upload.rows.len(), 1);
+        assert_eq!(upload.rows[0].client, "codex");
+        // 本机快照完整保留新增来源，供总览与报表使用。
+        assert_eq!(s.rows.len(), 2);
+        assert_eq!(s.upload_omitted_clients(), vec!["penguin"]);
+    }
+    #[test]
+    fn upload_is_empty_when_every_source_is_not_yet_shared() {
+        let s = normalize_graph(graph("penguin")).unwrap();
+        assert!(s.for_upload().rows.is_empty());
+        assert_eq!(s.upload_omitted_clients(), vec!["penguin"]);
+        assert_eq!(client_label("penguin"), "PenguinHarness");
+        assert_eq!(client_label("codex"), "Codex");
+        assert_eq!(client_label("unknown"), "unknown");
+    }
     fn graph(client: &str) -> Value {
         json!({"meta":{"version":"4.23.1"},"contributions":[{"date":today().to_string(),"clients":[{"client":client,"modelId":"model","tokens":{"input":100,"output":30,"cacheRead":20,"cacheWrite":0,"reasoning":5},"prompt":"PRIVATE"}]}]})
     }
@@ -654,5 +922,53 @@ mod tests {
         assert_eq!(s.hours[0].hour, format!("{yesterday} 23:00"));
         assert_eq!(s.hours[1].hour, format!("{today_str} 10:00"));
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_detailed_pinpoints_client_date_and_field() {
+        let future = (today() + Duration::days(1)).to_string();
+        let future_snap = Snapshot {
+            version: 1,
+            collector: "club-usage@1".into(),
+            captured_at: now(),
+            rows: vec![Row {
+                date: future.clone(),
+                client: "zcode".into(),
+                model: "gpt-5".into(),
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                unavailable: vec![],
+            }],
+            hours: vec![],
+        };
+        let err = future_snap.validate_detailed().unwrap_err();
+        assert_eq!(err.client.as_deref(), Some("zcode"));
+        assert_eq!(err.date.as_deref(), Some(future.as_str()));
+        assert_eq!(err.field.as_deref(), Some("date"));
+        assert!(err.reason.contains(&future));
+
+        let big_snap = Snapshot {
+            version: 1,
+            collector: "club-usage@1".into(),
+            captured_at: now(),
+            rows: vec![Row {
+                date: today().to_string(),
+                client: "claude".into(),
+                model: "claude-sonnet".into(),
+                input: 1_000_000_000_001,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                unavailable: vec![],
+            }],
+            hours: vec![],
+        };
+        let err = big_snap.validate_detailed().unwrap_err();
+        assert_eq!(err.client.as_deref(), Some("claude"));
+        assert_eq!(err.field.as_deref(), Some("input"));
     }
 }

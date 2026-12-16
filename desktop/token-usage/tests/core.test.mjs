@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { UsageController, siteOrigin, summary, request } from "../core.mjs";
+import { todayISO } from "../renderer/analytics.mjs";
 const id = "11111111-1111-4111-8111-111111111111";
+// 用当天日期，避免写死的日期滑出近 90 天窗口后测试失效。
 const snapshot = {
   rows: [
     {
-      date: "2026-09-16",
+      date: todayISO(),
       client: "codex",
       model: "fixture-model",
       input: 80,
@@ -151,7 +153,8 @@ test("logout revokes the credential and clears the local account", async () => {
   assert.ok(!saved.at(-1).token);
 });
 test("Shanghai day and week use disjoint normalized counts", () => {
-  const s = summary(snapshot, new Date("2026-09-15T16:01:00Z"));
+  const fixed = { rows: [{ ...snapshot.rows[0], date: "2026-09-16" }] };
+  const s = summary(fixed, new Date("2026-09-15T16:01:00Z"));
   assert.equal(s.today, 130);
   assert.equal(s.week, 130);
   assert.equal(s.month, 130);
@@ -306,6 +309,31 @@ test("request surfaces underlying cause details and supports custom fetchImpl", 
   );
   assert.deepEqual(ok, { ok: true });
 });
+test("request reads errors[0] even when details is present, matching the Rust parser", async () => {
+  await assert.rejects(
+    () =>
+      request(
+        "https://changzhouai.club",
+        "/api/token-usage/sync",
+        { ok: true },
+        "tok",
+        "POST",
+        async () =>
+          new Response(
+            JSON.stringify({
+              details: { message: "x" },
+              errors: [{ client: "zcode", field: "date" }],
+              clients: [" zcode "],
+            }),
+            { status: 422, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    (err) =>
+      err.client === "zcode" &&
+      err.field === "date" &&
+      JSON.stringify(err.clients) === JSON.stringify(["zcode"]),
+  );
+});
 test("sync keeps local hours while omitting hours from /api/token-usage/sync payload", async () => {
   let uploaded;
   const today = new Date().toISOString().slice(0, 10);
@@ -338,4 +366,161 @@ test("sync keeps local hours while omitting hours from /api/token-usage/sync pay
   assert.equal(c.state().snapshot.hours.length, 1);
   assert.equal(Object.hasOwn(uploaded, "hours"), false);
   assert.equal(uploaded.rows.length, 1);
+});
+test("sync uploads only community-supported sources and keeps new sources local", async () => {
+  let uploaded;
+  const today = new Date().toISOString().slice(0, 10);
+  const mixed = {
+    version: 1,
+    collector: "club-usage@1",
+    captured_at: new Date().toISOString(),
+    rows: [
+      { ...snapshot.rows[0], date: today },
+      {
+        ...snapshot.rows[0],
+        date: today,
+        client: "penguin",
+        model: "penguin-model",
+      },
+    ],
+  };
+  const { c } = fixture({
+    settings: {
+      token: "tok",
+      enabled: true,
+      sources: { codex: true, claude: true, opencode: true, penguin: true },
+    },
+    collect: async () => mixed,
+    api: async (_site, path, body) => {
+      if (path === "/api/token-usage/sync") uploaded = body;
+      return { ok: true };
+    },
+  });
+  await c.sync();
+  assert.equal(uploaded.rows.length, 1);
+  assert.equal(uploaded.rows[0].client, "codex");
+  // 本机快照仍保留新增来源，供总览与报表使用。
+  assert.equal(c.state().snapshot.rows.length, 2);
+  assert.match(c.state().message, /PenguinHarness/);
+  assert.equal(c.state().pendingUpload, false);
+});
+test("sync uploads an empty snapshot when every recorded source is not yet shared", async () => {
+  // 服务端按设备整份替换；空快照用于清掉此前上传、现已不再记录的来源。
+  let uploads = 0;
+  let uploaded;
+  const today = new Date().toISOString().slice(0, 10);
+  const only = {
+    version: 1,
+    collector: "club-usage@1",
+    captured_at: new Date().toISOString(),
+    rows: [
+      {
+        ...snapshot.rows[0],
+        date: today,
+        client: "penguin",
+        model: "penguin-model",
+      },
+    ],
+  };
+  const { c } = fixture({
+    settings: {
+      token: "tok",
+      enabled: true,
+      sources: { codex: true, claude: true, opencode: true, penguin: true },
+    },
+    collect: async () => only,
+    api: async (_site, path, body) => {
+      if (path === "/api/token-usage/sync") {
+        uploads++;
+        uploaded = body;
+      }
+      return { ok: true };
+    },
+  });
+  await c.sync();
+  assert.equal(uploads, 1);
+  assert.deepEqual(uploaded.rows, []);
+  assert.equal(c.state().pendingUpload, false);
+  assert.match(c.state().message, /暂无社区榜单/);
+  assert.equal(c.state().snapshot.rows.length, 1);
+});
+
+test("upload failure preserves pendingUpload, surfaces structured error details, and clears on retry", async () => {
+  const today = todayISO();
+  const snap = {
+    version: 1,
+    collector: "club-usage@1",
+    captured_at: `${today}T10:00:00.000Z`,
+    rows: [
+      {
+        date: today,
+        client: "zcode",
+        model: "glm-5",
+        input: 100,
+        output: 20,
+        cache_read: 0,
+        cache_write: 0,
+        reasoning: 0,
+      },
+    ],
+  };
+  let shouldFail = true;
+  const c = new UsageController({
+    settings: {
+      token: "tok",
+      enabled: true,
+      sources: { zcode: true },
+    },
+    save: async () => {},
+    collect: async () => snap,
+    api: async (_site, path, _body, _token, _method, fetchImpl) => {
+      if (path !== "/api/token-usage/sync") return { ok: true };
+      if (shouldFail) {
+        return await request(
+          "https://changzhouai.club",
+          path,
+          {},
+          "tok",
+          "POST",
+          async () =>
+            new Response(
+              JSON.stringify({
+                message: "统计日期超过服务器当前日期",
+                code: "DATE_OUT_OF_RANGE",
+                client: "zcode",
+                date: "2026-12-14",
+                field: "date",
+                reason: "统计日期超过服务器当前日期 2026-12-13",
+                suggestion: "检查本机系统时间及原始统计记录。",
+              }),
+              {
+                status: 422,
+                headers: {
+                  "content-type": "application/json",
+                  "x-request-id": "req_test_123",
+                },
+              },
+            ),
+        );
+      }
+      return { ok: true };
+    },
+  });
+
+  await c.sync();
+  const failedState = c.state();
+  assert.equal(failedState.pendingUpload, true);
+  assert.equal(failedState.uploadError.httpStatus, 422);
+  assert.equal(failedState.uploadError.serverCode, "DATE_OUT_OF_RANGE");
+  assert.equal(failedState.uploadError.requestId, "req_test_123");
+  assert.equal(failedState.uploadError.client, "zcode");
+  assert.equal(failedState.uploadError.clientLabel, "ZCode");
+  assert.equal(failedState.uploadError.date, "2026-12-14");
+  assert.equal(failedState.uploadError.field, "date");
+  assert.equal(failedState.uploadError.batch.rows, 1);
+
+  shouldFail = false;
+  await c.sync();
+  assert.equal(c.state().pendingUpload, false);
+  assert.equal(c.state().uploadError, null);
 });

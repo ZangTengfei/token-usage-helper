@@ -33,7 +33,7 @@ npm run build
 - 桌面宿主和原生采集位于 `desktop/token-usage-tauri`。
 - 共享界面和 JavaScript 测试位于 `desktop/token-usage`。
 - 命令行采集器位于 `public/tools`。
-- 新增来源时编辑 `sources.json`，再运行 `node scripts/sync-token-usage-sources.mjs`。社区同步的白名单和数据库规则由服务端维护者配套更新，服务端上线后才发布客户端。
+- 新增来源时编辑 `sources.json`，再运行 `node scripts/sync-token-usage-sources.mjs`。`upload` 表示社区榜单是否已支持该来源：新来源先标 `false`，数据只在本机统计；社区网站的来源白名单、校验规则和数据库迁移上线后再改为 `true`，客户端才会把它纳入上传快照。社区同步的白名单和数据库规则由服务端维护者配套更新。
 
 合并由维护者负责，合并后自动发版，贡献者不需要任何发布凭证。PR 标题会进入更新说明，请按 `feat(范围): 说明` 的格式写清楚改了什么。
 
@@ -66,5 +66,5 @@ Linux 只发布 AppImage，应用内更新也只在 AppImage 上生效；构建�
 
 ### 与社区网站的配合
 
-- 新增统计来源：先在网站仓库更新来源白名单与数据库迁移并上线，再在本仓库改 `sources.json` 并发版。两边的 `sources.json` 应保持一致。
+- 新增统计来源：先在网站仓库更新来源白名单与数据库迁移并上线，再在本仓库把 `sources.json` 的 `upload` 改为 `true` 并发版。服务端未上线前 `upload: false` 的来源只在本机统计，上传快照会自动跳过，不会拖累已支持来源的同步。两边的 `sources.json` 应保持一致。
 - `public/tools/club-usage.mjs` 以本仓库为准，改动发版后同步一份到网站仓库的 `public/tools/`。
