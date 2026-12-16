@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 mod antigravity;
+mod applog;
 mod codex;
 mod collector;
 mod credentials;

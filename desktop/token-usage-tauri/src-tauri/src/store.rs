@@ -245,6 +245,8 @@ impl Store {
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
                 .map_err(|_| "无法保护配置目录。")?;
         }
+        crate::applog::init(&directory);
+        crate::applog::info(format!("客户端启动 v{}", env!("CARGO_PKG_VERSION")));
         let path = directory.join("settings.json");
         let mut message = String::new();
         let mut settings = if path.exists() {
@@ -731,6 +733,13 @@ impl Store {
         self.busy(true, "reading");
         self.message("正在读取本机记录…");
         self.emit(app);
+        let started = std::time::Instant::now();
+        crate::applog::info(format!(
+            "开始采集 来源=[{}] 上传={} 已登录={}",
+            clients.join(","),
+            upload,
+            token.is_some()
+        ));
         let mut snapshot = match collector::collect(
             &self.executable,
             &clients,
@@ -740,6 +749,11 @@ impl Store {
         {
             Ok(s) => s,
             Err(e) => {
+                crate::applog::error(format!(
+                    "采集失败 耗时={}ms 来源=[{}] 原因={e}",
+                    started.elapsed().as_millis(),
+                    clients.join(",")
+                ));
                 let mut d = self.inner.lock().unwrap();
                 for c in clients {
                     d.settings.source_status[&c] =
@@ -752,6 +766,13 @@ impl Store {
         };
         // 在这里校验而不是在 collector 内部，才能把出错的来源、日期和字段交给诊断卡片。
         if let Err(issue) = snapshot.validate_detailed() {
+            crate::applog::error(format!(
+                "采集结果校验失败 来源={:?} 日期={:?} 字段={:?} 原因={}",
+                issue.client,
+                issue.date,
+                issue.field,
+                issue.summary()
+            ));
             self.inner.lock().unwrap().upload_error = Some(build_read_error(&issue));
             let _ = self.save();
             return Err(issue.summary());
@@ -766,7 +787,24 @@ impl Store {
                 d.settings.source_status[c] = json!({"state":if rows>0{"found"}else{"empty"},"rows":rows,"checkedAt":model::now()});
             }
         }
+        {
+            let d = self.inner.lock().unwrap();
+            let per_source = clients
+                .iter()
+                .map(|c| {
+                    let rows = d.settings.source_status[c]["rows"].as_u64().unwrap_or(0);
+                    format!("{c}={rows}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::applog::info(format!(
+                "采集完成 耗时={}ms 总行数={} 各来源行数: {per_source}",
+                started.elapsed().as_millis(),
+                snapshot.rows.len()
+            ));
+        }
         if let Err(e) = collector::guard_snapshot(old.as_ref(), &snapshot, &clients) {
+            crate::applog::warn(format!("快照保护拦截，未覆盖旧数据：{e}"));
             let _ = self.save();
             return Err(e);
         }
@@ -780,6 +818,7 @@ impl Store {
         self.save()?;
         self.emit(app);
         if !upload || token.is_none() {
+            crate::applog::info("本机统计已保存，跳过上传");
             self.message("本机统计已更新；尚未上传社区。");
             return Ok(());
         }
@@ -800,6 +839,7 @@ impl Store {
             .await
         {
             Ok(result) if result["ok"] == true => {
+                crate::applog::info("上传成功");
                 let mut d = self.inner.lock().unwrap();
                 d.settings.last_synced_at = Some(model::now());
                 d.settings.pending_upload = false;
@@ -818,6 +858,7 @@ impl Store {
                 Ok(())
             }
             Ok(_) => {
+                crate::applog::warn("上传未获服务端确认(ok!=true)");
                 let err = ApiError {
                     status: 200,
                     message: "社区尚未确认接收，请稍后重试。".into(),
@@ -828,6 +869,10 @@ impl Store {
                 Err("本机统计已保存，社区尚未确认接收，请稍后重试。".into())
             }
             Err(e) => {
+                crate::applog::error(format!(
+                    "上传失败 状态={} 代码={:?} 请求ID={:?} 来源={:?} 日期={:?} 字段={:?} 原因={}",
+                    e.status, e.code, e.request_id, e.client, e.date, e.field, e.message
+                ));
                 if e.status == 401 {
                     let mut d = self.inner.lock().unwrap();
                     d.settings.enabled = false;
