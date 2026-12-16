@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import { UsageController, siteOrigin, summary, request } from "../core.mjs";
 import { todayISO } from "../renderer/analytics.mjs";
 const id = "11111111-1111-4111-8111-111111111111";
+// 用当天日期，避免写死的日期滑出近 90 天窗口后测试失效。
 const snapshot = {
   rows: [
     {
-      date: "2026-09-16",
+      date: todayISO(),
       client: "codex",
       model: "fixture-model",
       input: 80,
@@ -152,7 +153,8 @@ test("logout revokes the credential and clears the local account", async () => {
   assert.ok(!saved.at(-1).token);
 });
 test("Shanghai day and week use disjoint normalized counts", () => {
-  const s = summary(snapshot, new Date("2026-09-15T16:01:00Z"));
+  const fixed = { rows: [{ ...snapshot.rows[0], date: "2026-09-16" }] };
+  const s = summary(fixed, new Date("2026-09-15T16:01:00Z"));
   assert.equal(s.today, 130);
   assert.equal(s.week, 130);
   assert.equal(s.month, 130);
