@@ -152,28 +152,28 @@ export const SOURCES = [
     "label": "PenguinHarness",
     "adapter": "local-v1",
     "defaultEnabled": false,
-    "upload": false
+    "upload": true
   },
   {
     "id": "stepcode",
     "label": "StepCode",
     "adapter": "local-v1",
     "defaultEnabled": false,
-    "upload": false
+    "upload": true
   },
   {
     "id": "minimax",
     "label": "MiniMax Code",
     "adapter": "local-v1",
     "defaultEnabled": false,
-    "upload": false
+    "upload": true
   },
   {
     "id": "raccoon",
     "label": "商汤小浣熊",
     "adapter": "local-v1",
     "defaultEnabled": false,
-    "upload": false
+    "upload": true
   },
   {
     "id": "antigravity",
@@ -187,21 +187,21 @@ export const SOURCES = [
     "label": "Muse Code",
     "adapter": "tokscale",
     "defaultEnabled": false,
-    "upload": false
+    "upload": true
   },
   {
     "id": "commandcode",
     "label": "Command Code",
     "adapter": "tokscale",
     "defaultEnabled": false,
-    "upload": false
+    "upload": true
   },
   {
     "id": "mimocode",
     "label": "MiMo Code",
     "adapter": "tokscale",
     "defaultEnabled": false,
-    "upload": false
+    "upload": true
   },
   {
     "id": "cursor",

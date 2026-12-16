@@ -32,6 +32,13 @@ pub struct Data {
     pub detected: Value,
     last_attempt: Option<chrono::DateTime<chrono::Utc>>,
     last_profile_attempt: Option<chrono::DateTime<chrono::Utc>>,
+    capabilities: Option<CapabilityCache>,
+}
+/// 服务端支持的上传来源，按站点缓存；`clients` 为 None 表示上次拉取失败，正在使用内置清单。
+struct CapabilityCache {
+    site: String,
+    clients: Option<Vec<String>>,
+    fetched_at: chrono::DateTime<chrono::Utc>,
 }
 pub struct Store {
     pub inner: Mutex<Data>,
@@ -61,18 +68,6 @@ fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 /// 上传提示里列出留在本机的来源：最多点名 3 个，其余折叠为数量。
-fn omitted_note(clients: &[&str]) -> String {
-    let names: Vec<&str> = clients
-        .iter()
-        .take(3)
-        .map(|id| model::client_label(id))
-        .collect();
-    if clients.len() > 3 {
-        format!("{} 等 {} 个来源", names.join("、"), clients.len())
-    } else {
-        names.join("、")
-    }
-}
 fn secret() -> String {
     let mut data = [0u8; 32];
     OsRng.fill_bytes(&mut data);
@@ -184,6 +179,8 @@ fn build_upload_error(e: &ApiError, upload: &model::Snapshot) -> Value {
         .unwrap_or_else(|| {
             if e.status == 0 {
                 "请检查网络连接或代理设置后点击「重新同步」。".into()
+            } else if e.code.as_deref() == Some("unsupported_source") {
+                "社区服务端暂不支持部分来源，已刷新支持列表；点击「重新同步」后不支持的来源将仅在本机统计。".into()
             } else if client.is_some() || date.is_some() || field.is_some() {
                 "请检查对应统计来源的本机记录与系统时间，修复后点击「重新同步」。".into()
             } else {
@@ -366,6 +363,7 @@ impl Store {
                 detected,
                 last_attempt: None,
                 last_profile_attempt: None,
+                capabilities: None,
             }),
             operation: tokio::sync::Mutex::new(()),
             path,
@@ -535,6 +533,61 @@ impl Store {
             return Err(parse_api_error(status.as_u16(), &value, header_request_id));
         }
         Ok(value)
+    }
+    /// 服务端支持的上传来源（`GET /api/token-usage/capabilities`）。拿不到（旧服务端 404、超时、格式不对）时
+    /// 返回 None，由调用方退回内置 UPLOAD_CLIENTS；成功结果缓存 6 小时，失败 10 分钟后再试。
+    async fn upload_capabilities(&self) -> Option<Vec<String>> {
+        let site = {
+            let d = self.inner.lock().unwrap();
+            let site = d.settings.site.clone();
+            if let Some(cache) = d.capabilities.as_ref().filter(|c| c.site == site) {
+                let age = (chrono::Utc::now() - cache.fetched_at).num_seconds();
+                if model::capabilities_fresh(cache.clients.is_some(), age) {
+                    return cache.clients.clone();
+                }
+            }
+            site
+        };
+        // Public data: never attach the device credential.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.request(
+                "/api/token-usage/capabilities",
+                None,
+                None,
+                reqwest::Method::GET,
+            ),
+        )
+        .await;
+        let clients = match result {
+            Ok(Ok(value)) => {
+                let clients = model::parse_capabilities(&value);
+                if clients.is_none() {
+                    crate::applog::warn("服务端支持来源列表格式无效，使用内置清单");
+                }
+                clients
+            }
+            Ok(Err(e)) => {
+                crate::applog::warn(format!(
+                    "未取得服务端支持来源列表 状态={}，使用内置清单",
+                    e.status
+                ));
+                None
+            }
+            Err(_) => {
+                crate::applog::warn("获取服务端支持来源列表超时，使用内置清单");
+                None
+            }
+        };
+        let mut d = self.inner.lock().unwrap();
+        if d.settings.site == site {
+            d.capabilities = Some(CapabilityCache {
+                site,
+                clients: clients.clone(),
+                fetched_at: chrono::Utc::now(),
+            });
+        }
+        clients
     }
     pub async fn leaderboard(&self, period: Value) -> Result<Value, String> {
         let period = period
@@ -825,9 +878,17 @@ impl Store {
         self.busy(true, "uploading");
         self.message("本机统计已保存，正在上传社区…");
         self.emit(app);
-        // 社区榜单只识别已登记来源；新增来源留在本机，避免整包被服务端拒绝。
-        let upload = snapshot.for_upload();
-        let omitted = snapshot.upload_omitted_clients();
+        // 只上传本机目录与服务端都支持的来源；其余留在本机，避免整包被服务端拒绝。
+        let server_clients = self.upload_capabilities().await;
+        let allowed = model::upload_clients(server_clients.as_deref());
+        let upload = snapshot.for_upload(&allowed);
+        let omitted = snapshot.upload_omitted_clients(&allowed);
+        if !omitted.unsupported.is_empty() {
+            crate::applog::info(format!(
+                "服务端暂不支持的来源仅在本机统计: {}",
+                omitted.unsupported.join(",")
+            ));
+        }
         // 即使过滤后没有可上传的记录也照常提交：服务端按设备整份替换，空快照才能清掉此前上传的数据。
         match self
             .request(
@@ -847,14 +908,10 @@ impl Store {
                 drop(d);
                 self.save()
                     .map_err(|_| "社区已接收统计，但本机上传状态未保存。")?;
-                self.message(if omitted.is_empty() {
-                    "读取与上传均已完成。".to_string()
-                } else {
-                    format!(
-                        "读取与上传均已完成。{} 暂无社区榜单，仅在本机统计。",
-                        omitted_note(&omitted)
-                    )
-                });
+                self.message(format!(
+                    "读取与上传均已完成。{}",
+                    model::upload_note(&omitted)
+                ));
                 Ok(())
             }
             Ok(_) => {
@@ -881,6 +938,10 @@ impl Store {
                     self.save()?;
                     Err("社区连接已失效，已暂停上传。请退出账号后重新登录；本机统计已保留。".into())
                 } else {
+                    if e.code.as_deref() == Some("unsupported_source") {
+                        // 支持列表可能已过期：下次同步重新拉取，再按最新列表过滤。
+                        self.inner.lock().unwrap().capabilities = None;
+                    }
                     let detail = build_upload_error(&e, &upload);
                     self.inner.lock().unwrap().upload_error = Some(detail);
                     Err(format!("本机统计已保存，上传未完成：{}", e.message))

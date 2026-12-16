@@ -66,5 +66,7 @@ Linux 只发布 AppImage，应用内更新也只在 AppImage 上生效；构建�
 
 ### 与社区网站的配合
 
-- 新增统计来源：先在网站仓库更新来源白名单与数据库迁移并上线，再在本仓库把 `sources.json` 的 `upload` 改为 `true` 并发版。服务端未上线前 `upload: false` 的来源只在本机统计，上传快照会自动跳过，不会拖累已支持来源的同步。两边的 `sources.json` 应保持一致。
+- 新增统计来源：先在网站仓库更新来源白名单与数据库迁移并上线，再在本仓库把 `sources.json` 的 `upload` 改为 `true` 并发版。`upload: false` 的来源只在本机统计，上传快照会自动跳过，不会拖累已支持来源的同步。两边的 `sources.json` 应保持一致。
+- 服务端支持列表：上传前客户端会请求公开接口 `GET /api/token-usage/capabilities`（返回 `{ clients, collectors, limits }`），实际上传的来源 = `sources.json` 中 `upload: true` 的来源 ∩ 服务端返回的 `clients`。接口 404（旧服务端）、超时（5 秒）或格式不对（`clients` 缺失、为空或含非字符串）时退回内置的 `UPLOAD_CLIENTS`。成功结果按站点缓存 6 小时，失败 10 分钟后再试；上传遇到 400 `unsupported_source` 时清掉缓存，下次同步重新拉取。三处实现保持一致：桌面版 Rust（`model.rs` / `store.rs`）、`desktop/token-usage/core.mjs` 与 `public/tools/club-usage.mjs`。
+- 同步提示会区分两种情况：服务端暂不支持的来源逐个点名（「社区服务端暂不支持 X、Y，这些来源仅在本机统计。」）；本机目录尚未开放上传的来源仍提示「暂无社区榜单，仅在本机统计」。
 - `public/tools/club-usage.mjs` 以本仓库为准，改动发版后同步一份到网站仓库的 `public/tools/`。

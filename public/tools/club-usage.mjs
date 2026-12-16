@@ -50,7 +50,7 @@ export const DEFAULT_CLIENTS = ["codex","claude","opencode"];
 // prettier-ignore
 const LOCAL_CLIENTS = ["zcode","teleagent","qoder","kiro","penguin","stepcode","minimax","raccoon"];
 // prettier-ignore
-export const UPLOAD_CLIENTS = ["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","antigravity","cursor"];
+export const UPLOAD_CLIENTS = ["codex","claude","opencode","gemini","kimi","qwen","openclaw","dsh","cline","roocode","kilocode","copilot","hermes","pi","goose","droid","workbuddy","zcode","teleagent","qoder","kiro","penguin","stepcode","minimax","raccoon","antigravity","muse","commandcode","mimocode","cursor"];
 // END GENERATED USAGE SOURCES
 const allowedClients = new Set(SUPPORTED_CLIENTS);
 const antigravityClients = ["antigravity", "antigravity-cli", "antigravity-extension"];
@@ -1540,21 +1540,68 @@ export async function collect(
     await rm(directory, { recursive: true, force: true });
   }
 }
-// 上传只带社区榜单已支持的来源（sources.json `upload: true`）；
-// 新增来源与小时数据仅在本机使用，避免服务端整包拒绝。
-export function uploadPayload(snapshot) {
+// 服务端支持来源列表：`watch` 长期运行时成功结果 6 小时内复用，失败（旧服务端 404、超时、格式不对）10 分钟后再试。
+const CAPABILITIES_TTL_MS = 6 * 60 * 60_000;
+const CAPABILITIES_RETRY_MS = 10 * 60_000;
+let capabilitiesCache = null;
+export function resetCapabilitiesCache() {
+  capabilitiesCache = null;
+}
+export function parseCapabilities(data) {
+  const clients = data?.clients;
+  if (
+    !Array.isArray(clients) ||
+    !clients.length ||
+    !clients.every((id) => typeof id === "string" && id.trim())
+  )
+    return null;
+  return [...new Set(clients.map((id) => id.trim()))];
+}
+/// 拉取 `GET /api/token-usage/capabilities`；拿不到时返回 null，由 uploadPayload 退回内置 UPLOAD_CLIENTS。
+export async function fetchCapabilities(site, fetchImpl = fetch, now = Date.now()) {
+  const origin = validateSite(site);
+  const cached = capabilitiesCache;
+  if (
+    cached?.site === origin &&
+    now - cached.fetchedAt <
+      (cached.clients ? CAPABILITIES_TTL_MS : CAPABILITIES_RETRY_MS)
+  )
+    return cached.clients;
+  let clients = null;
+  try {
+    const response = await fetchImpl(`${origin}/api/token-usage/capabilities`, {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (response.ok) clients = parseCapabilities(await response.json());
+  } catch {
+    /* 网络失败、超时或非 JSON：退回内置清单。 */
+  }
+  capabilitiesCache = { site: origin, clients, fetchedAt: now };
+  return clients;
+}
+// 上传来源 = 本机目录标为 upload 的来源 ∩ 服务端支持列表；新增来源与小时数据仅在本机使用，避免服务端整包拒绝。
+// omitted：本机目录尚未开放上传；unsupported：本机已开放但服务端暂不支持。
+export function uploadPayload(snapshot, serverClients = null) {
   const { hours: _hours, ...rest } = snapshot;
-  const rows = rest.rows.filter((row) => UPLOAD_CLIENTS.includes(row.client));
+  const allowed = Array.isArray(serverClients)
+    ? UPLOAD_CLIENTS.filter((id) => serverClients.includes(id))
+    : UPLOAD_CLIENTS;
+  const rows = rest.rows.filter((row) => allowed.includes(row.client));
+  const present = (id) => rest.rows.some((row) => row.client === id);
   const omitted = SUPPORTED_CLIENTS.filter(
-    (id) =>
-      !UPLOAD_CLIENTS.includes(id) &&
-      rest.rows.some((row) => row.client === id),
+    (id) => !UPLOAD_CLIENTS.includes(id) && present(id),
   );
-  return { payload: { ...rest, rows }, omitted };
+  const unsupported = UPLOAD_CLIENTS.filter(
+    (id) => !allowed.includes(id) && present(id),
+  );
+  return { payload: { ...rest, rows }, omitted, unsupported };
 }
 export async function upload(cfg, snapshot, fetchImpl = fetch) {
   // 即使过滤后没有可上传的记录也照常提交：服务端按设备整份替换，空快照才能清掉此前上传的数据。
-  const { payload, omitted } = uploadPayload(snapshot);
+  const serverClients = await fetchCapabilities(cfg.site, fetchImpl);
+  const { payload, omitted, unsupported } = uploadPayload(snapshot, serverClients);
   const response = await fetchImpl(
     `${validateSite(cfg.site)}/api/token-usage/sync`,
     {
@@ -1574,10 +1621,14 @@ export async function upload(cfg, snapshot, fetchImpl = fetch) {
   } catch {
     throw new Error(`网站没有返回有效数据（HTTP ${response.status}）。`);
   }
-  if (!response.ok)
+  if (!response.ok) {
+    // 支持列表可能已过期：下次同步重新拉取。
+    if (data?.error === "unsupported_source" || data?.code === "unsupported_source")
+      resetCapabilitiesCache();
     throw new Error(data.message || `上传失败（HTTP ${response.status}）。`);
+  }
   if (data.ok !== true) throw new Error("网站没有确认同步成功，请稍后重试。");
-  return { ...data, omitted, uploaded: payload.rows.length };
+  return { ...data, omitted, unsupported, uploaded: payload.rows.length };
 }
 async function sync() {
   const cfg = await config();
@@ -1591,6 +1642,10 @@ async function sync() {
   console.log(
     `${new Date().toLocaleString("zh-CN")} ${result.unchanged ? "快照已存在" : "同步成功"} · ${result.uploaded} 条统计 · ${cfg.site}/token-usage`,
   );
+  if (result.unsupported?.length)
+    console.log(
+      `社区服务端暂不支持 ${result.unsupported.join("、")}，这些来源仅在本机统计。`,
+    );
   if (result.omitted?.length)
     console.log(
       `另有 ${result.omitted.length} 个来源（${result.omitted.join("、")}）暂无社区榜单，仅在本机统计。`,
