@@ -1,0 +1,24 @@
+setupAgentStartupPolicy: wait-for-setup
+
+worktree:
+  sharedDirectories:
+    - node_modules
+    - desktop/token-usage-tauri/node_modules
+
+scripts:
+  setup: |
+    set -eu
+
+    if [ -d "node_modules" ] && [ -f "node_modules/sharp/package.json" ]; then
+      echo "[orca setup] 根目录 node_modules 已就绪，跳过 npm ci"
+    else
+      echo "[orca setup] 根目录依赖缺失，执行 npm ci..."
+      npm ci
+    fi
+
+    if [ -d "desktop/token-usage-tauri/node_modules" ] && [ -f "desktop/token-usage-tauri/node_modules/@tauri-apps/cli/tauri.js" ]; then
+      echo "[orca setup] desktop/token-usage-tauri/node_modules 已就绪，跳过 npm ci"
+    else
+      echo "[orca setup] desktop/token-usage-tauri 依赖缺失，执行 npm ci..."
+      npm ci --prefix desktop/token-usage-tauri
+    fi
