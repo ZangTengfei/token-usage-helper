@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Token 用量速览</title>
+    <link rel="stylesheet" href="tray-mac.css" />
+  </head>
+  <body>
+    <main id="panel">
+      <div class="row">
+        <h1 id="title">今日 Token</h1>
+        <label
+          >包含缓存<input id="cache" type="checkbox" role="switch" checked
+        /></label>
+      </div>
+      <div class="row total">
+        <div id="amount">—</div>
+        <span id="comparison"></span>
+      </div>
+      <div class="row">
+        <h2>近 7 天</h2>
+        <span class="muted" id="week"></span>
+      </div>
+      <div id="chart" role="group" aria-label="选择日期"></div>
+      <section>
+        <div class="row">
+          <h2>用量分布</h2>
+          <div class="switch" role="group" aria-label="分组方式">
+            <button id="tools">工具</button><button id="models">模型</button>
+          </div>
+        </div>
+        <div id="ranking"></div>
+      </section>
+      <p id="message" role="alert" hidden></p>
+      <footer class="row">
+        <span id="status" role="status"></span>
+        <button id="refresh" aria-label="读取本机记录" disabled>
+          <svg viewBox="0 0 24 24">
+            <path d="M20 10a8 8 0 1 0-.8 6M20 4v6h-6" />
+          </svg>
+        </button>
+        <button id="open">打开面板</button>
+        <button
+          id="more"
+          aria-label="更多操作"
+          aria-expanded="false"
+          aria-controls="menu"
+        >
+          <svg viewBox="0 0 24 24">
+            <path d="M4 12h.01M12 12h.01M20 12h.01" stroke-width="4" />
+          </svg>
+        </button>
+      </footer>
+      <div id="menu" hidden>
+        <button id="board">社区排行榜</button>
+        <button id="settings">设置</button>
+        <hr />
+        <button id="quit">退出</button>
+      </div>
+    </main>
+    <script type="module" src="tray-mac.js"></script>
+  </body>
+</html>
