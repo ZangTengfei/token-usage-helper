@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Token 用量助手 · macOS 菜单栏交互原型</title>
+<style>
+  :root {
+    font: 13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    font-variant-numeric: tabular-nums;
+    color: #171f1d;
+    --green: #0b8552;
+    --muted: #616e69;
+    --line: #e1e7e4;
+  }
+  * { box-sizing: border-box }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(ellipse at 3% 0%, #f8ebe0, transparent 46%),
+      radial-gradient(ellipse at 105% 100%, #70b7be, transparent 63%),
+      linear-gradient(135deg, #b6c5ef, #e2ecfa 52%, #a6dcd5);
+  }
+  button, select { color: inherit; font: inherit; cursor: pointer }
+  button { border: 0; padding: 0; background: transparent; border-radius: 7px }
+  button:hover { background: #122d2110 }
+  :focus-visible { outline: 2px solid var(--green); outline-offset: 2px }
+  [hidden] { display: none !important }
+  svg { display: block; width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+  .row { display: flex; align-items: center; justify-content: space-between }
+  .menubar { height: 32px; background: #ffffff61; box-shadow: 0 1px #1523300c; display: grid; grid-template-columns: 1fr 34px 1fr; align-items: center }
+  #icon { grid-column: 2; height: 28px; display: grid; place-items: center }
+  #icon[aria-expanded=true] { background: #0d23361c }
+  .system { margin-left: 12px; display: flex; align-items: center; gap: 13px; font-weight: 550; white-space: nowrap }
+  .system svg { width: 19px; height: 19px; stroke-width: 2.2 }
+  .stage { margin: 10px auto; width: min(380px, 96vw); min-height: 455px }
+  main {
+    position: relative;
+    border-radius: 17px;
+    padding: 19px 20px 14px;
+    background: #fcfdfef5;
+    border: 1px solid #ffffffdb;
+    box-shadow: 0 20px 44px #17314d26, 0 4px 12px #17314d12, 0 0 0 1px #14262f1a;
+  }
+  h1, h2 { margin: 0; font-size: 14px; font-weight: 600 }
+  h1 { font-size: 15px }
+  .muted, label { color: var(--muted); font-size: 12px }
+  label { display: flex; gap: 7px; align-items: center; cursor: pointer }
+  input {
+    appearance: none; margin: 0; width: 30px; border-radius: 12px; padding: 2px;
+    background: #a2aba7; cursor: pointer;
+  }
+  input::before { display: block; content: ""; width: 14px; height: 14px; background: white; border-radius: 50%; box-shadow: 0 1px 3px #0002 }
+  input:checked { background: var(--green) }
+  input:checked::before { transform: translateX(12px) }
+  .total { margin: 6px 0 21px; align-items: baseline; flex-wrap: wrap; gap: 3px }
+  #amount { font-size: 38px; letter-spacing: -1.3px; font-weight: 650; line-height: 1.24 }
+  #amount small { font-size: 19px; font-weight: 600; margin-left: 4px }
+  #comparison { font-size: 12px; color: var(--muted) }
+  #chart { display: grid; grid-template-columns: repeat(7, 1fr); margin: 11px -6px 15px }
+  #chart button { display: grid; justify-items: center; align-items: end; grid-template-rows: 59px 23px; color: var(--muted); font-size: 12px; padding: 3px 0 }
+  .column { width: 53%; background: #b0ddc9; border-radius: 5px 5px 2px 2px }
+  #chart button[aria-pressed=true] { color: var(--green); font-weight: 650 }
+  #chart button[aria-pressed=true] .column, #chart button:hover .column { background: var(--green) }
+  #chart button .column.missing { background: transparent; border-bottom: 2px dashed currentColor; opacity: .55 }
+  section, footer { border-top: 1px solid var(--line); padding-top: 14px }
+  .switch { padding: 2px; border-radius: 8px; background: #e9eeef; display: flex }
+  .switch button { padding: 4px 13px; font-size: 12px; color: var(--muted); border-radius: 6px }
+  .switch [aria-pressed=true] { background: white; color: #18211e; box-shadow: 0 1px 3px #16281d26; font-weight: 550 }
+  #ranking { margin: 8px 0 12px; min-height: 108px }
+  .entry { display: grid; grid-template-columns: 36% 1fr 22% 11%; align-items: center; height: 36px; gap: 6px }
+  .name { display: flex; align-items: center; gap: 8px; font-weight: 500 }
+  .name img { border-radius: 5px; width: 20px; height: 20px }
+  .rail { height: 6px; border-radius: 5px; overflow: hidden; background: #e5edeb }
+  .rail i { display: block; height: 100%; border-radius: inherit; background: var(--green) }
+  .entry > :nth-last-child(-n+2) { text-align: right }
+  .empty { text-align: center; line-height: 108px; color: var(--muted) }
+  footer { gap: 6px }
+  footer button { min-width: 30px; height: 32px; display: grid; place-items: center }
+  #status { margin-right: auto; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted) }
+  #status::before { content: ""; width: 7px; height: 7px; background: var(--green); border-radius: 50% }
+  #status.warn, #status.warn::before { color: #ab5000; --green: #bc6500 }
+  #open { font-weight: 550; background: var(--green); color: white; padding: 0 14px; border-radius: 9px }
+  #open:hover { background: #076c42 }
+  #menu { position: absolute; right: 16px; bottom: 55px; background: #fff; padding: 5px; width: 142px; box-shadow: 0 4px 20px #0002, 0 0 0 1px #0001; border-radius: 11px }
+  #menu button { display: block; padding: 6px 10px; width: 100%; text-align: left }
+  #menu hr { border: none; border-top: 1px solid var(--line); margin: 4px }
+  aside { display: flex; justify-content: center; align-items: center; gap: 8px; margin: 20px auto; font-size: 12px; color: #374d57 }
+  select { border: 0; border-radius: 6px; background: #ffffff80; padding: 4px }
+  #note { text-align: center; font-size: 12px; margin: 10px; min-height: 30px }
+  @media (max-width: 555px) { .system svg:first-child, .system span { display: none } }
+  @media (max-width: 365px) {
+    main { padding-inline: 12px }
+    .entry { font-size: 12px; grid-template-columns: 40% 1fr 23% 12% }
+    #amount { font-size: 31px }
+    #open { padding: 0 8px }
+    footer { gap: 2px }
+  }
+</style>
+<header class="menubar">
+  <button id="icon" aria-label="Token 用量助手" aria-expanded="true" aria-controls="panel">
+    <img src="../public/brand/logo-dark-small.svg" width="21" alt="">
+  </button>
+  <div class="system" aria-hidden="true">
+    <svg viewBox="0 0 24 24"><rect x="1" y="6" width="19" height="12" rx="3" stroke-width="1.4"/><rect x="3" y="8" width="14" height="8" rx="1.5" fill="currentColor" stroke="none"/><path d="M23 11v2"/></svg>
+    <svg viewBox="0 0 24 24"><path d="M1 8q11-9 22 0M5 12q7-6 14 0M9 16q3-3 6 0M12 19h.1"/></svg>
+    <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+    <div><span>12月26日 周六　</span>20:03</div>
+  </div>
+</header>
+<div class="stage">
+  <main id="panel">
+    <div class="row">
+      <h1 id="title"></h1>
+      <label>包含缓存<input id="cache" type="checkbox" role="switch" checked></label>
+    </div>
+    <div class="row total"><div id="amount"></div><span id="comparison"></span></div>
+    <div class="row">
+      <h2>近 7 天</h2><span class="muted" id="week"></span>
+    </div>
+    <div id="chart" role="group" aria-label="选择日期"></div>
+    <section>
+      <div class="row">
+        <h2>用量分布</h2>
+        <div class="switch" role="group" aria-label="分组方式">
+          <button id="tools">工具</button><button id="models">模型</button>
+        </div>
+      </div>
+      <div id="ranking"></div>
+    </section>
+    <footer class="row">
+      <span id="status" role="status"></span>
+      <button id="refresh"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-.8 6M20 4v6h-6"/></svg></button>
+      <button id="open">打开面板</button>
+      <button id="more" aria-label="更多操作" aria-expanded="false" aria-controls="menu">
+        <svg viewBox="0 0 24 24"><path d="M4 12h.01M12 12h.01M20 12h.01" stroke-width="4"/></svg>
+      </button>
+    </footer>
+    <div id="menu" hidden>
+      <button>社区排行榜</button><button>设置</button><hr><button>退出</button>
+    </div>
+  </main>
+</div>
+<aside>
+  示例数据
+  <select id="scenario" aria-label="预览状态">
+    <option value="synced">已同步</option>
+    <option value="local">仅本机</option>
+    <option value="error">同步失败</option>
+    <option value="empty">今日无记录</option>
+  </select>
+</aside>
+<div id="note" role="status"></div>
+<script>
+  // 固定在 12 月 26 日的演示快照。单位为千 Token，按工具列出总量与去缓存用量。
+  const sources = [
+    ["codex", "Codex", "GPT-5.2"],
+    ["claude", "Claude Code", "Opus 4.5"],
+    ["gemini", "Gemini CLI", "Gemini 3 Pro"],
+  ];
+  const days = [
+    [[2900, 640], [1890, 1000], [330, 110]],
+    [[6280, 1210], [1380, 600], [650, 320]],
+    [[1180, 450], [2180, 1060], [370, 110]],
+    [[7590, 980], [2970, 1300], [1380, 470]],
+    [[4350, 720], [1480, 790], [950, 390]],
+    [[6200, 1350], [3062, 1220], [1100, 510]],
+    [[8735, 1490], [3083, 1720], [1028, 530]],
+  ];
+  const $ = id => document.getElementById(id);
+  const format = n => (n / 10).toLocaleString("zh-CN", {maximumFractionDigits: 1});
+  let selected = 6, models = false, updated = "20:02";
+  const bars = days.map((_, index) => {
+    const button = document.createElement("button");
+    button.innerHTML = '<span class="column"></span>' + (index === 6 ? "今天" : 20 + index);
+    button.onclick = () => { selected = index; render() };
+    $("chart").append(button);
+    return button;
+  });
+  function render() {
+    const mode = $("scenario").value;
+    const rows = days.map((day, index) => mode === "empty" && index === 6
+      ? [] : day.map(pair => pair[$("cache").checked ? 0 : 1]));
+    const totals = rows.map(day => day.reduce((sum, n) => sum + n, 0));
+    const total = totals[selected];
+    $("title").textContent = (selected === 6 ? "今日" : "12 月 " + (20 + selected) + " 日") + " Token";
+    $("amount").innerHTML = rows[selected].length ? format(total) + "<small>万</small>" : "—";
+    $("comparison").textContent = selected === 6 ? "昨日全天 " + format(totals[5]) + " 万" : "";
+    $("week").textContent = "合计 " + format(totals.reduce((a, b) => a + b)) + " 万";
+    bars.forEach((button, i) => {
+      const column = button.firstChild;
+      column.style.height = 100 * totals[i] / Math.max(...totals, 1) + "%";
+      column.classList.toggle("missing", !rows[i].length);
+      button.setAttribute("aria-pressed", i === selected);
+      button.title = "12 月 " + (20 + i) + " 日 · " + (rows[i].length ? format(totals[i]) + " 万 Token" : "暂无记录");
+      button.setAttribute("aria-label", button.title);
+    });
+    $("tools").setAttribute("aria-pressed", !models);
+    $("models").setAttribute("aria-pressed", models);
+    $("ranking").innerHTML = rows[selected].length
+      ? rows[selected].map((n, i) => ({n, source: sources[i]}))
+        .sort((a, b) => b.n - a.n)
+        .map(({n, source: [icon, tool, model]}) => {
+          const percent = Math.round(n / total * 100);
+          return `<div class="entry">
+            <div class="name">${models ? model : '<img src="../desktop/token-usage/renderer/icons/' + icon + '.webp" alt="">' + tool}</div>
+            <span class="rail"><i style="width:${percent}%"></i></span>
+            <span>${format(n)} 万</span><span class="muted">${percent}%</span>
+          </div>`;
+        }).join("")
+      : '<div class="empty">今天还没有用量记录</div>';
+    const state = { synced: "已同步", error: "同步失败", local: "仅本机", empty: "仅本机" }[mode];
+    $("status").textContent = updated + " 更新 · " + state;
+    $("status").classList.toggle("warn", mode === "error");
+    $("refresh").title = mode === "error" ? "重新同步" : state === "仅本机" ? "读取本机记录" : "读取并同步";
+    $("refresh").setAttribute("aria-label", $("refresh").title);
+  }
+  function menu(show) {
+    $("menu").hidden = !show;
+    $("more").setAttribute("aria-expanded", show);
+  }
+  function panel(show) {
+    menu(false);
+    $("panel").hidden = !show;
+    $("icon").setAttribute("aria-expanded", show);
+    $("note").textContent = show ? "" : "点菜单栏图标重新打开速览";
+    if (show) { selected = 6; render() }
+  }
+  $("icon").onclick = () => panel($("panel").hidden);
+  $("icon").oncontextmenu = event => { event.preventDefault(); panel(true) };
+  $("cache").onchange = render;
+  $("tools").onclick = () => { models = false; render() };
+  $("models").onclick = () => { models = true; render() };
+  $("scenario").onchange = () => { updated = "20:02"; panel(true) };
+  $("refresh").onclick = () => {
+    if ($("scenario").value === "error") $("scenario").value = "synced";
+    updated = "20:03";
+    render();
+    $("note").textContent = "已模拟刷新示例数据";
+  };
+  $("more").onclick = () => menu($("menu").hidden);
+  $("open").onclick = () => $("note").textContent = "正式版将打开主窗口的「总览」";
+  $("menu").onclick = event => {
+    if (event.target.tagName !== "BUTTON") return;
+    if (event.target.textContent === "退出") panel(false);
+    else $("note").textContent = "正式版将打开「" + event.target.textContent + "」";
+    menu(false);
+  };
+  document.addEventListener("click", event => {
+    if (!event.target.closest("#more, #menu")) menu(false);
+    if (!event.target.closest("main, #icon, aside")) panel(false);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") $("menu").hidden ? panel(false) : menu(false);
+  });
+  render();
+</script>
+</html>
