@@ -1,5 +1,6 @@
 import { DEFAULT_CLIENTS } from "./renderer/source-catalog.mjs";
 import { safeAvatarUrl } from "./renderer/profile.mjs";
+import { THEMES, normalizeTheme } from "./renderer/theme.mjs";
 import {
   CLIENTS,
   todayISO,
@@ -161,6 +162,10 @@ export async function request(
   return data;
 }
 export class UsageController {
+  #settingsWrites = Promise.resolve();
+  #persistedSettings;
+  #theme;
+
   constructor({
     settings = {},
     detectedSources = {},
@@ -170,7 +175,9 @@ export class UsageController {
     open,
     changed = () => {},
   }) {
-    this.settings = { site: DEFAULT_SITE, enabled: true, ...settings };
+    const { theme, ...usageSettings } = settings;
+    this.#theme = normalizeTheme(theme);
+    this.settings = { site: DEFAULT_SITE, enabled: true, ...usageSettings };
     this.settings.site = siteOrigin(this.settings.site);
     this.settings.sources = Object.fromEntries(
       Object.keys(CLIENTS).map((id) => [
@@ -232,6 +239,7 @@ export class UsageController {
   state() {
     return {
       site: this.settings.site,
+      theme: this.theme,
       linked: Boolean(this.settings.token),
       nickname: this.settings.nickname || "",
       avatarUrl: safeAvatarUrl(this.settings.avatarUrl),
@@ -257,8 +265,26 @@ export class UsageController {
   emit() {
     this.changed(this.state());
   }
+  get theme() {
+    return this.#theme;
+  }
+  #writeSettings(settings, theme) {
+    const pending = this.#settingsWrites.then(async () => {
+      // Theme changes patch the last successful write. Usage saves use the
+      // theme committed when they reach the front of the queue.
+      const next = {
+        ...(settings ?? this.#persistedSettings ?? this.settings),
+        theme: theme ?? this.#theme,
+      };
+      await this.save(next);
+      this.#persistedSettings = next;
+      this.#theme = next.theme;
+    });
+    this.#settingsWrites = pending.catch(() => {});
+    return pending;
+  }
   async persist() {
-    await this.save({ ...this.settings });
+    await this.#writeSettings({ ...this.settings });
     this.emit();
   }
   async leaderboard(period) {
@@ -394,7 +420,7 @@ export class UsageController {
           enabled: true,
         };
         // Save encrypted credentials before marking the login complete.
-        await this.save(next);
+        await this.#writeSettings(next);
         this.settings = next;
         this.settings.avatarUrl = "";
         this.lastProfileAttempt = 0;
@@ -483,7 +509,7 @@ export class UsageController {
         pendingUpload: true,
         sourcesChanged: false,
       };
-      await this.save(next);
+      await this.#writeSettings(next);
       if (generation !== this.generation) return;
       this.settings = {
         ...this.settings,
@@ -539,7 +565,7 @@ export class UsageController {
             ))
               this.settings.sourceStatus[id] = { state: "error", checkedAt };
           try {
-            await this.save({ ...this.settings });
+            await this.#writeSettings({ ...this.settings });
           } catch {
             /* Retain the original read/save error. */
           }
@@ -647,7 +673,7 @@ export class UsageController {
     this.busy = true;
     this.emit();
     try {
-      await this.save(next);
+      await this.#writeSettings(next);
       if (generation !== this.generation)
         throw new Error("同步状态已改变，请重新设置来源。");
       this.generation++;
@@ -709,6 +735,11 @@ export class UsageController {
     this.uploadError = null;
     this.message = "已退出账号，并停止这台电脑上传。";
     await this.persist();
+  }
+  async setTheme(value) {
+    if (!THEMES.includes(value)) throw new Error("无效的外观主题设置。");
+    await this.#writeSettings(null, value);
+    this.emit();
   }
   async setSite(value) {
     if (this.settings.token || this.pending || this.busy)

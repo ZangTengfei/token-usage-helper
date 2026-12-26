@@ -39,6 +39,7 @@ try {
   const page = await browser.newPage({
     viewport: { width: 380, height: 520 },
     deviceScaleFactor: 1,
+    colorScheme: "light",
   });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -116,6 +117,24 @@ try {
     path: join(output, "tray.png"),
     omitBackground: true,
   });
+  const theme = () => page.locator("html").getAttribute("data-resolved-theme");
+  const panelColor = () =>
+    page.locator("#panel").evaluate((panel) => getComputedStyle(panel).backgroundColor);
+  await update({ theme: "dark" });
+  assert.equal(await theme(), "dark");
+  assert.equal(await panelColor(), "rgb(20, 28, 25)");
+  await page.screenshot({
+    path: join(output, "tray-dark.png"),
+    omitBackground: true,
+  });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await update({ theme: "light" });
+  assert.equal(await theme(), "light");
+  assert.equal(await panelColor(), "rgb(252, 253, 254)");
+  await update({ theme: "system" });
+  assert.equal(await theme(), "dark");
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.waitForFunction(() => document.documentElement.dataset.resolvedTheme === "light");
   await page.locator("#chart button").nth(5).click();
   assert.equal(await text("#amount"), "1036.2万");
   await page.locator("#chart button").last().click();
@@ -195,7 +214,7 @@ try {
   assert.match(await text("#comparison"), /374万/);
   assert.deepEqual(errors, []);
   console.log(
-    "PASS Mac tray: totals, charts, ranking, dates, status, navigation, size",
+    "PASS Mac tray: totals, charts, ranking, dates, status, navigation, size, and themes",
     height,
   );
 } finally {

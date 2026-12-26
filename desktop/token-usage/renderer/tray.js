@@ -1,4 +1,5 @@
 import { dashboard, syncStatus } from "./analytics.mjs";
+import { applyTheme, initTheme } from "./theme.mjs";
 const $ = (id) => document.getElementById(id),
   format = (n) =>
     new Intl.NumberFormat("zh-CN", {
@@ -11,6 +12,7 @@ const dailyFormat = (n) =>
     maximumFractionDigits: 1,
   }).format(n);
 function render(state) {
+  applyTheme(state?.theme);
   const r = dashboard(state.snapshot, { range: 7 });
   $("tray-today").textContent = r.metrics.today.days
     ? format(r.metrics.today.total)
@@ -73,6 +75,7 @@ $("tray-settings").onclick = () => act("open", "settings");
 $("tray-sync").onclick = () => act("sync");
 $("tray-board").onclick = () => act("board");
 $("tray-quit").onclick = () => act("quit");
+initTheme();
 window.clubUsage.subscribe(render);
 window.clubUsage.state().then(render);
 

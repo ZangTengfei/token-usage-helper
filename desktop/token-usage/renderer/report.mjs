@@ -4,6 +4,7 @@
 import { CLIENTS, FIELDS, todayISO, shiftDate, reportPeriod, reportSummary, reportTrend, hourlyReport, heatCells, dashboard } from "./analytics.mjs";
 import { dailyChart } from "./trends.mjs";
 import { enhanceSelect } from "./select.mjs";
+import { cssVar, isDarkTheme } from "./theme.mjs";
 
 const $ = (id) => document.getElementById(id);
 const format = (n) =>
@@ -43,6 +44,24 @@ const COLORS = [
   "#6f8a35",
   "#6c7a86",
 ];
+const DARK_COLORS = [
+  "#2ec486",
+  "#5ba3f0",
+  "#f09a4a",
+  "#a78bfa",
+  "#38bfd1",
+  "#e879a0",
+  "#9bc058",
+  "#94a8b3",
+  "#4fd49a",
+  "#7d96f0",
+  "#d9b252",
+  "#c47cd4",
+  "#42c4af",
+  "#ec84af",
+  "#93b84c",
+  "#889aa6",
+];
 const TOOL_COLORS = [
   "#0ea5a4",
   "#2563eb",
@@ -53,7 +72,20 @@ const TOOL_COLORS = [
   "#0284c7",
   "#64748b",
 ];
+const DARK_TOOL_COLORS = [
+  "#2dd4bf",
+  "#60a5fa",
+  "#a78bfa",
+  "#fb923c",
+  "#f472b6",
+  "#4ade80",
+  "#38bdf8",
+  "#94a3b8",
+];
 const GRAY = "#82909a";
+const activeColors = () => (isDarkTheme() ? DARK_COLORS : COLORS);
+const activeToolColors = () => (isDarkTheme() ? DARK_TOOL_COLORS : TOOL_COLORS);
+const activeGray = () => cssVar("--chart-other", GRAY);
 const DONUT = { size: 220, inner: 0.65, outer: 0.91, padAngle: 2 };
 
 function svg(tag, attrs = {}, text) {
@@ -99,10 +131,11 @@ export function donutSlicePath(cx, cy, outer, inner, startAngle, endAngle) {
 
 // 颜色分配：列表原序、跳过全零行、同名只占一号——保证环形图与趋势图同一模型同色。
 export function colorMap(rows) {
+  const palette = activeColors();
   const map = new Map();
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!(Number(row?.tokens) > 0) || map.has(row.name)) continue;
-    map.set(row.name, COLORS[map.size % COLORS.length]);
+    map.set(row.name, palette[map.size % palette.length]);
   }
   return map;
 }
@@ -168,7 +201,7 @@ function donut(
       cy,
       r: round1((outerR + innerR) / 2),
       fill: "none",
-      stroke: "#f2f5f3",
+      stroke: cssVar("--chart-donut-empty", "#f2f5f3"),
       "stroke-width": round1(outerR - innerR),
     }),
   );
@@ -217,7 +250,7 @@ function donut(
     item.type = "button";
     item.setAttribute("aria-pressed", String(isActive));
     item.append(element("span", String(legend.childElementCount + 1).padStart(2, "0"), "rank-no"));
-    const color = colors.get(row.name) || GRAY;
+    const color = colors.get(row.name) || activeGray();
     const icon = iconFor ? iconFor(row.name, color) : null;
     const name = element("span", display(row.name), "donut-name");
     name.title = display(row.name);
@@ -252,12 +285,12 @@ function donut(
     const start = angle + gap;
     const end = angle + sweep - gap;
     angle += sweep;
-    const fill = slice.other ? GRAY : colors.get(slice.name) || GRAY;
+    const fill = slice.other ? activeGray() : colors.get(slice.name) || activeGray();
     const path = svg("path", {
       d: donutSlicePath(cx, cy, outerR, innerR, start, end),
       fill,
       "fill-rule": "evenodd",
-      stroke: "#ffffff",
+      stroke: cssVar("--chart-donut-gap", "#ffffff"),
       "stroke-width": 1.8,
     });
     path.append(
@@ -311,10 +344,11 @@ let summary = null;
 let colors = new Map();
 
 function toolColorMap(rows) {
+  const palette = activeToolColors();
   const map = new Map();
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!(Number(row?.tokens) > 0) || map.has(row.name)) continue;
-    map.set(row.name, TOOL_COLORS[map.size % TOOL_COLORS.length]);
+    map.set(row.name, palette[map.size % palette.length]);
   }
   return map;
 }
@@ -407,7 +441,7 @@ function renderTable() {
   }
   for (const m of rows) {
     const share = summary.total ? m.tokens / summary.total : 0;
-    const color = colors.get(m.name) || GRAY;
+    const color = colors.get(m.name) || activeGray();
     const row = element(
       "tr",
       undefined,
@@ -495,8 +529,9 @@ function refreshTrend() {
     single ? "" : `日均 ${format(mean)}`, summary.unavailable.includes(metric) ? "部分来源未提供该分项" : ""];
   $("report-trend-subtitle").textContent = notes.filter(Boolean).join(" · ");
   const palette = dimension === "model" ? colorMap(summary.models) : toolColorMap(summary.tools);
+  const fallbackPalette = activeColors();
   for (const row of dimension === "model" ? data.models : data.tools)
-    if (row.tokens && !palette.has(row.name)) palette.set(row.name, COLORS[palette.size % COLORS.length]);
+    if (row.tokens && !palette.has(row.name)) palette.set(row.name, fallbackPalette[palette.size % fallbackPalette.length]);
   dailyChart(data, dimension, null, {
     host: "report-trend", legendHost: "report-trend-legend", tooltipHost: "report-trend-tip",
     colorFor: (name) => palette.get(name),
@@ -578,9 +613,20 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
     x2: "0",
     y2: "1",
   });
+  const tokenLine = cssVar("--chart-token-line", "#ce7a26");
+  const tokenText = cssVar("--chart-token-text", "#b3671c");
+  const tokenLabel = cssVar("--chart-token-label", "#8e4a0c");
+  const cacheLine = cssVar("--chart-cache-line", "#3576b7");
+  const cacheText = cssVar("--chart-cache-text", "#2f6ea8");
+  const cacheLabel = cssVar("--chart-cache-label", "#265c94");
+  const gridBase = cssVar("--chart-grid-base", "#d2dcd8");
+  const gridSoft = cssVar("--chart-grid-soft", "#e8eeeb");
+  const axisText = cssVar("--chart-axis-text", "#53645f");
+  const guideLine = cssVar("--chart-guide-line", "#8aa198");
+  const dotStroke = cssVar("--chart-donut-gap", "#ffffff");
   grad.append(
-    svg("stop", { offset: "0%", "stop-color": "#ce7a26", "stop-opacity": "0.24" }),
-    svg("stop", { offset: "100%", "stop-color": "#ce7a26", "stop-opacity": "0.01" }),
+    svg("stop", { offset: "0%", "stop-color": tokenLine, "stop-opacity": "0.24" }),
+    svg("stop", { offset: "100%", "stop-color": tokenLine, "stop-opacity": "0.01" }),
   );
   defs.append(grad);
   root.append(defs);
@@ -593,17 +639,17 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
         x2: right,
         y1: y,
         y2: y,
-        stroke: i === 0 ? "#d2dcd8" : "#e8eeeb",
+        stroke: i === 0 ? gridBase : gridSoft,
         ...(i === 0 ? {} : { "stroke-dasharray": "3 4" }),
       }),
       svg(
         "text",
-        { x: HOURLY_LEFT - 8, y: y + 4, "text-anchor": "end", fill: "#2f6ea8", visibility: showCache ? "visible" : "hidden", "font-size": 11 },
+        { x: HOURLY_LEFT - 8, y: y + 4, "text-anchor": "end", fill: cacheText, visibility: showCache ? "visible" : "hidden", "font-size": 11 },
         `${i * 25}%`,
       ),
       svg(
         "text",
-        { x: right + 8, y: y + 4, fill: "#b3671c", visibility: showTokens ? "visible" : "hidden", "font-size": 11 },
+        { x: right + 8, y: y + 4, fill: tokenText, visibility: showTokens ? "visible" : "hidden", "font-size": 11 },
         format((maxTokens * i) / 4),
       ),
     );
@@ -617,7 +663,7 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
     root.append(
       svg(
         "text",
-        { x: x(i), y: HOURLY_BOTTOM + 22, "text-anchor": "middle", fill: "#53645f", "font-size": 12 },
+        { x: x(i), y: HOURLY_BOTTOM + 22, "text-anchor": "middle", fill: axisText, "font-size": 12 },
         slots[i].label,
       ),
     );
@@ -645,14 +691,14 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
     });
     flush();
   }
-  if (showTokens) drawSegments(s => s.known ? tokenY(s.tokens) : null, "#ce7a26", true);
-  if (showCache) drawSegments(s => s.cacheShare === null ? null : shareY(s.cacheShare), "#3576b7", false);
+  if (showTokens) drawSegments(s => s.known ? tokenY(s.tokens) : null, tokenLine, true);
+  if (showCache) drawSegments(s => s.cacheShare === null ? null : shareY(s.cacheShare), cacheLine, false);
   const crosshair = svg("line", {
     x1: HOURLY_LEFT,
     x2: HOURLY_LEFT,
     y1: HOURLY_TOP,
     y2: HOURLY_BOTTOM,
-    stroke: "#8aa198",
+    stroke: guideLine,
     "stroke-width": 1,
     "stroke-dasharray": "3 3",
     visibility: "hidden",
@@ -666,8 +712,8 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
           cx: x(i),
           cy: shareY(slot.cacheShare),
           r: 3.5,
-          fill: "#3576b7",
-          stroke: "#ffffff",
+          fill: cacheLine,
+          stroke: dotStroke,
           "stroke-width": 1.5,
         })
       : null;
@@ -678,8 +724,8 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
           cx: x(i),
           cy: tokenY(slot.tokens),
           r: 3.5,
-          fill: "#ce7a26",
-          stroke: "#ffffff",
+          fill: tokenLine,
+          stroke: dotStroke,
           "stroke-width": 1.5,
         })
       : null;
@@ -727,7 +773,7 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
         {
           "text-anchor": anchor,
           class: "hourly-point-label",
-          fill: "#8e4a0c",
+          fill: tokenLabel,
           x: px,
           y: py,
         },
@@ -754,7 +800,7 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
         {
           "text-anchor": anchor,
           class: "hourly-point-label",
-          fill: "#265c94",
+          fill: cacheLabel,
           x: px,
           y: chosenY,
         },
@@ -795,7 +841,7 @@ export function hourlyChart(host, slots, tipHost = null, { showCache = true, sho
         if (slot.cacheShare !== null) {
           const row = element("div", undefined, "tip-row");
           const dot = element("i");
-          dot.style.backgroundColor = "#3576b7";
+          dot.style.backgroundColor = cacheLine;
           row.append(dot, element("span", "缓存占比"), element("b", `${Math.round(slot.cacheShare * 100)}%`));
           nodes.push(row);
         }
@@ -922,7 +968,9 @@ function renderHourly(current) {
     item.append(element("strong", value));
     stats.append(item);
   }
-  for (const [key, label, color] of [["showCache", "缓存占比", "#3576b7"], ["showTokens", "Token", "#ce7a26"]]) {
+  const cacheLegendColor = cssVar("--chart-cache-line", "#3576b7");
+  const tokenLegendColor = cssVar("--chart-token-line", "#ce7a26");
+  for (const [key, label, color] of [["showCache", "缓存占比", cacheLegendColor], ["showTokens", "Token", tokenLegendColor]]) {
     const button = element("button");
     const item = element("span");
     const dot = element("i");
@@ -1047,15 +1095,15 @@ function renderCacheSparkline() {
       x2: W - 4,
       y1: round1(H / 2),
       y2: round1(H / 2),
-      stroke: "#e2ebe6",
+      stroke: cssVar("--chart-spark-mid", "#e2ebe6"),
       "stroke-dasharray": "3 3",
       "vector-effect": "non-scaling-stroke",
     }),
-    svg("path", { d: area, fill: "#3576b71c" }),
+    svg("path", { d: area, fill: cssVar("--chart-cache-area", "#3576b71c") }),
     svg("polyline", {
       points: coords.map(([px, py]) => `${px},${py}`).join(" "),
       fill: "none",
-      stroke: "#3576b7",
+      stroke: cssVar("--chart-cache-line", "#3576b7"),
       "stroke-width": 2,
       "vector-effect": "non-scaling-stroke",
       "stroke-linejoin": "round",
@@ -1092,6 +1140,7 @@ export function renderReport(current) {
     state.range, state.includeCache, state.client,
     todayISO(),
     Math.floor(Date.now() / 3_600_000),
+    isDarkTheme(),
   ]);
   if (key === signature) return;
   signature = key;

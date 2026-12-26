@@ -632,3 +632,74 @@ test("upload failure preserves pendingUpload, surfaces structured error details,
   assert.equal(c.state().pendingUpload, false);
   assert.equal(c.state().uploadError, null);
 });
+
+test("theme defaults to system, persists valid values, and rejects invalid input", async () => {
+  const { c, saved } = fixture({ settings: { theme: "invalid-legacy" } });
+  assert.equal(c.state().theme, "system");
+  await c.setTheme("dark");
+  assert.equal(c.state().theme, "dark");
+  assert.equal(saved.at(-1).theme, "dark");
+  await c.setTheme("light");
+  assert.equal(c.state().theme, "light");
+  await assert.rejects(() => c.setTheme("neon"), /无效的外观主题/);
+  assert.equal(c.state().theme, "light");
+});
+
+test("a failed theme write keeps the committed theme for subsequent usage saves", async () => {
+  const started = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  const saved = [];
+  const emitted = [];
+  const { c } = fixture({
+    settings: { theme: "light" },
+    save: async (next) => {
+      if (next.theme === "dark") {
+        started.resolve();
+        await write.promise;
+      }
+      saved.push(next);
+    },
+    changed: (state) => emitted.push(state.theme),
+  });
+  const changing = c.setTheme("dark");
+  const failure = assert.rejects(changing, /disk full/);
+  await started.promise;
+  assert.equal(c.state().theme, "light");
+  const pausing = c.pause();
+  write.reject(new Error("disk full"));
+  await failure;
+  await pausing;
+  assert.deepEqual(emitted, ["light"]);
+  assert.equal(saved.at(-1).theme, "light");
+  assert.equal(saved.at(-1).enabled, false);
+  await c.setTheme("system");
+  assert.equal(c.state().theme, "system");
+});
+
+test("theme writes preserve saved usage and carry forward into queued saves", async () => {
+  const started = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  const saved = [];
+  const { c } = fixture({
+    settings: { theme: "light" },
+    save: async (next) => {
+      if (!saved.length) {
+        started.resolve();
+        await write.promise;
+      }
+      saved.push(next);
+    },
+  });
+  const collecting = c.sync({ upload: false });
+  await started.promise;
+  const changing = c.setTheme("dark");
+  write.resolve();
+  await Promise.all([collecting, changing]);
+  assert.equal(saved.at(-1).snapshot.rows[0].model, "fixture-model");
+  assert.equal(saved.at(-1).theme, "dark");
+  await Promise.all([c.setTheme("system"), c.pause()]);
+  assert.equal(c.state().theme, "system");
+  assert.equal(saved.at(-1).theme, "system");
+  assert.equal(saved.at(-1).enabled, false);
+  assert.equal(saved.at(-1).snapshot.rows[0].model, "fixture-model");
+});

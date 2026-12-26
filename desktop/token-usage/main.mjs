@@ -8,6 +8,7 @@ import {
   Tray,
   Menu,
   nativeImage,
+  nativeTheme,
   powerMonitor,
   screen,
 } from "electron";
@@ -85,31 +86,25 @@ else {
       // Environment override is only a development/test entry point, never a renderer capability.
       if (process.env.CLUB_USAGE_SITE && !settings.token)
         settings.site = siteOrigin(process.env.CLUB_USAGE_SITE);
-      let saveQueue = Promise.resolve();
-      function save(next) {
-        const job = async () => {
-          const stored = { ...next };
-          delete stored.token;
-          if (next.token) {
-            if (
-              !safeStorage.isEncryptionAvailable() ||
-              (process.platform === "linux" &&
-                safeStorage.getSelectedStorageBackend() === "basic_text")
-            )
-              throw new Error("系统安全存储暂不可用，请解锁系统钥匙串后重试。");
-            stored.credential = safeStorage
-              .encryptString(next.token)
-              .toString("base64");
-          }
-          await mkdir(directory, { recursive: true, mode: 0o700 });
-          await writeFile(file + ".tmp", JSON.stringify(stored), {
-            mode: 0o600,
-          });
-          await rename(file + ".tmp", file);
-        };
-        const pending = saveQueue.then(job, job);
-        saveQueue = pending.catch(() => {});
-        return pending;
+      async function save(next) {
+        const stored = { ...next };
+        delete stored.token;
+        if (next.token) {
+          if (
+            !safeStorage.isEncryptionAvailable() ||
+            (process.platform === "linux" &&
+              safeStorage.getSelectedStorageBackend() === "basic_text")
+          )
+            throw new Error("系统安全存储暂不可用，请解锁系统钥匙串后重试。");
+          stored.credential = safeStorage
+            .encryptString(next.token)
+            .toString("base64");
+        }
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await writeFile(file + ".tmp", JSON.stringify(stored), {
+          mode: 0o600,
+        });
+        await rename(file + ".tmp", file);
       }
       controller = new UsageController({
         settings,
@@ -136,7 +131,11 @@ else {
             throw new Error("不允许打开此地址。");
           await shell.openExternal(url.href);
         },
-        changed: () => broadcast(),
+        changed: () => {
+          if (controller.theme !== nativeTheme.themeSource)
+            applyNativeTheme(controller.theme);
+          broadcast();
+        },
       });
       controller.message = loadError;
       const state = () => ({
@@ -144,6 +143,26 @@ else {
         launchAtLogin: app.getLoginItemSettings().openAtLogin,
         version: app.getVersion(),
         packaged: app.isPackaged,
+      });
+      function windowColors(mode) {
+        if (nativeTheme.themeSource !== mode) nativeTheme.themeSource = mode;
+        const dark = nativeTheme.shouldUseDarkColors;
+        return {
+          mainBg: dark ? "#0d1210" : "#f5f7f6",
+          trayBg: dark ? "#141c19" : "#f7f9f6",
+        };
+      }
+      function applyNativeTheme(mode) {
+        const colors = windowColors(mode);
+        if (window && !window.isDestroyed())
+          window.setBackgroundColor(colors.mainBg);
+        if (trayWindow && !trayWindow.isDestroyed())
+          trayWindow.setBackgroundColor(colors.trayBg);
+        return colors;
+      }
+      nativeTheme.on("updated", () => {
+        if (controller.theme === "system")
+          applyNativeTheme("system");
       });
       ipcMain.handle("usage:state", (event) => {
         verify(event);
@@ -180,6 +199,10 @@ else {
           if (action === "leaderboard") {
             try { return await controller.leaderboard(value); }
             catch { return { ok: false }; }
+          }
+          if (action === "theme") {
+            await controller.setTheme(value);
+            return { ok: true };
           }
           if (action === "profile") await controller.refreshProfile(true);
           else if (action === "login") await controller.start(hostname());
@@ -274,6 +297,7 @@ else {
           { label: "退出用量助手", click: () => app.quit() },
         ]);
       }
+      const { mainBg, trayBg } = applyNativeTheme(controller.theme);
       window = new BrowserWindow({
         width: 1080,
         height: 860,
@@ -281,7 +305,7 @@ else {
         minHeight: 650,
         show: false,
         title: APP_NAME,
-        backgroundColor: "#f5f7f6",
+        backgroundColor: mainBg,
         icon: join(root, "vendor/icon.png"),
         webPreferences: {
           preload: join(root, "preload.cjs"),
@@ -319,7 +343,7 @@ else {
         resizable: false,
         skipTaskbar: true,
         alwaysOnTop: true,
-        backgroundColor: "#f7f9f6",
+        backgroundColor: trayBg,
         title: "Token 用量速览",
         webPreferences: {
           preload: join(root, "preload.cjs"),

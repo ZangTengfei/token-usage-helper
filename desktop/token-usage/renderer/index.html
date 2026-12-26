@@ -8,6 +8,7 @@
       content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; connect-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <title>AI Club Token 用量助手</title>
+    <script src="theme-init.js"></script>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
@@ -561,6 +562,31 @@
               ><button id="disconnect" class="danger text-button" hidden>
                 退出账号并停止上传
               </button>
+            </div>
+          </section>
+          <section class="panel">
+            <h2>外观</h2>
+            <div class="setting-row appearance-row">
+              <span
+                class="setting-icon tone-purple"
+                data-icon="theme"
+                aria-hidden="true"
+              ></span>
+              <div class="setting-copy">
+                <b>主题外观</b>
+                <p id="theme-status">跟随系统浅色或暗色外观自动切换。</p>
+              </div>
+              <div class="theme-segmented" role="group" aria-label="主题外观">
+                <button type="button" data-theme-option="system" aria-pressed="true">
+                  跟随系统
+                </button>
+                <button type="button" data-theme-option="light" aria-pressed="false">
+                  浅色
+                </button>
+                <button type="button" data-theme-option="dark" aria-pressed="false">
+                  暗色
+                </button>
+              </div>
             </div>
           </section>
           <section class="panel">

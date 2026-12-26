@@ -1,4 +1,5 @@
 import { aggregate, CLIENTS, shiftDate, todayISO } from "./analytics.mjs";
+import { applyTheme, initTheme } from "./theme.mjs";
 
 const $ = (id) => document.getElementById(id);
 const compact = new Intl.NumberFormat("zh-CN", {
@@ -189,6 +190,7 @@ function message(text = "") {
 }
 
 function receive(next) {
+  applyTheme(next.theme);
   state = next;
   message();
   summarize();
@@ -242,6 +244,7 @@ window.addEventListener("focus", () => {
   else renderDay();
   renderStatus();
 });
+initTheme();
 summarize();
 window.clubUsage.subscribe(receive);
 window.clubUsage

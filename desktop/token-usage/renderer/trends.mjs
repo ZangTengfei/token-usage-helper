@@ -1,4 +1,5 @@
 import { CLIENTS } from "./analytics.mjs";
+import { cssVar, isDarkTheme } from "./theme.mjs";
 
 const colors = [
   "#198664",
@@ -9,6 +10,16 @@ const colors = [
   "#b45078",
   "#748747",
   "#82909a",
+];
+const darkColors = [
+  "#2ec486",
+  "#5ba3f0",
+  "#f09a4a",
+  "#a78bfa",
+  "#38bfd1",
+  "#e879a0",
+  "#9bc058",
+  "#94a8b3",
 ];
 const short = new Intl.NumberFormat("zh-CN", {
   notation: "compact",
@@ -44,6 +55,7 @@ function chart(host, name, width) {
   return root;
 }
 function axis(root, max, right) {
+  const gridStroke = cssVar("--chart-grid", "#dfe6e3");
   for (let i = 0; i <= 4; i++) {
     const y = bottom - (i * (bottom - top)) / 4;
     root.append(
@@ -52,7 +64,7 @@ function axis(root, max, right) {
         x2: right,
         y1: y,
         y2: y,
-        stroke: "#dfe6e3",
+        stroke: gridStroke,
         "stroke-dasharray": "3 4",
       }),
     );
@@ -69,7 +81,13 @@ function label(root, x, y, text, anchor = "middle") {
   root.append(
     svg(
       "text",
-      { x, y, "text-anchor": anchor, fill: "#53645f", "font-size": 12 },
+      {
+        x,
+        y,
+        "text-anchor": anchor,
+        fill: cssVar("--chart-axis-text", "#53645f"),
+        "font-size": 12,
+      },
       text,
     ),
   );
@@ -137,12 +155,14 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
     key === "tools" ? CLIENTS[name] || name : name;
   const names = named.map((r) => display(r.name));
   if (!filter && series.length > 8) names.push("其他");
+  const activeColors = isDarkTheme() ? darkColors : colors;
+  const otherColor = cssVar("--chart-other", "#82909a");
   const colorOf = (name, index) =>
     name === "其他"
-      ? "#82909a"
+      ? otherColor
       : colorFor
-        ? colorFor(named[index].name) || colors[index]
-        : colors[index];
+        ? colorFor(named[index].name) || activeColors[index]
+        : activeColors[index];
   legend(
     legendHost,
     names.map((n, i) => [n, colorOf(n, i)]),
@@ -223,7 +243,7 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
   if (options.mean > 0 && (!line || names.length === 1)) {
     const y = ordinate(options.mean);
     root.append(svg("line", { x1: left, x2: right, y1: y, y2: y,
-      stroke: "#70837c", "stroke-dasharray": "5 4" }));
+      stroke: cssVar("--chart-mean-line", "#70837c"), "stroke-dasharray": "5 4" }));
     label(root, right + 3, y + 4, "均", "start");
   }
   const dayGroups = [];
@@ -257,7 +277,7 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
       width: Math.min(step, Math.max(barWidth + 6, step * 0.84)),
       height: bottom - top,
       rx: 6,
-      fill: "#0b85520d",
+      fill: cssVar("--chart-hover-bg", "#0b85520d"),
       class: "trend-hover-guide",
     });
     hoverGuide.style.opacity = "0";
@@ -270,7 +290,7 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
           width: barWidth,
           height: bottom - top,
           rx: 6,
-          fill: "#f3f7f5",
+          fill: cssVar("--chart-single-bg", "#f3f7f5"),
         }),
       );
     }
@@ -316,7 +336,7 @@ export function dailyChart(report, dimension, selectDay, options = {}) {
               x,
               y: Math.max(top - 6, y - 6),
               "text-anchor": "middle",
-              fill: "#31413c",
+              fill: cssVar("--chart-value-text", "#31413c"),
               "font-size": 11,
               "font-weight": 600,
               class: "trend-value-label",

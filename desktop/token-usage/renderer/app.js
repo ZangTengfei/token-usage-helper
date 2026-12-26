@@ -5,6 +5,7 @@ import { DEFAULT_CLIENTS } from "./source-catalog.mjs";
 import { safeAvatarUrl } from "./profile.mjs";
 import { CommunityBoard } from "./leaderboard.mjs";
 import { enhanceSelect } from "./select.mjs";
+import { applyTheme, initTheme, isDarkTheme, normalizeTheme } from "./theme.mjs";
 import {
   dashboard,
   heatCells,
@@ -146,6 +147,7 @@ const icons = {
   settings: [
     "M14 6a4 4 0 0 0-5 5L3 17a2 2 0 0 0 4 4l6-6a4 4 0 0 0 5-5l-3 3-4-4Z",
   ],
+  theme: ["M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z"],
 };
 for (const holder of document.querySelectorAll("[data-icon]")) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -256,6 +258,7 @@ function renderCharts(force = false) {
     $("range").value,
     $("cache").checked,
     todayISO(),
+    isDarkTheme(),
   ]);
   if (!force && key === signature) return;
   signature = key;
@@ -699,8 +702,32 @@ function renderUploadError(state) {
   return true;
 }
 
+function syncThemeUI(mode, resolved) {
+  for (const button of document.querySelectorAll("[data-theme-option]"))
+    button.setAttribute(
+      "aria-pressed",
+      String(button.dataset.themeOption === mode),
+    );
+  const note = $("theme-status");
+  if (note) {
+    note.textContent =
+      mode === "system"
+        ? `跟随系统自动切换（当前：${resolved === "dark" ? "暗色" : "浅色"}）。`
+        : mode === "dark"
+          ? "已固定使用暗色外观，主窗口与托盘速览同步生效。"
+          : "已固定使用浅色外观，主窗口与托盘速览同步生效。";
+  }
+}
+
+function renderThemeControls(mode) {
+  const normalized = normalizeTheme(mode);
+  const resolved = applyTheme(normalized);
+  syncThemeUI(normalized, resolved);
+}
+
 function render(state) {
   current = state;
+  renderThemeControls(state.theme);
   if (board.site !== state.site) {
     board.useSite(state.site);
     if (view === "leaderboard") void loadBoard();
@@ -955,6 +982,20 @@ $("disconnect").onclick = () => {
     void act("disconnect");
 };
 $("quit").onclick = () => act("quit");
+const themeOptions = document.querySelectorAll("[data-theme-option]");
+for (const button of themeOptions)
+  button.onclick = async () => {
+    for (const option of themeOptions) option.disabled = true;
+    await act("theme", button.dataset.themeOption);
+    for (const option of themeOptions) option.disabled = false;
+  };
+initTheme((resolved, mode) => {
+  syncThemeUI(mode, resolved);
+  if (current) {
+    renderCharts(true);
+    if (view === "report") renderReport(current);
+  }
+});
 const markUpdateRead = mountUpdater(window.clubUsage, document);
 window.clubUsage.subscribe(render);
 window.clubUsage.navigate(changeView);

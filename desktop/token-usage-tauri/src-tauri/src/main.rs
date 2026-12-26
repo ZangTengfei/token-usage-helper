@@ -20,7 +20,10 @@ mod updater_tests;
 mod workbuddy;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    window::Color, Emitter, LogicalSize, Manager, PhysicalPosition, Theme, WebviewUrl,
+    WebviewWindowBuilder,
+};
 use tauri_plugin_autostart::ManagerExt;
 
 const TRAY_PATH: &str = if cfg!(target_os = "macos") {
@@ -28,6 +31,53 @@ const TRAY_PATH: &str = if cfg!(target_os = "macos") {
 } else {
     "/renderer/tray.html"
 };
+
+fn native_theme(mode: &str) -> Option<Theme> {
+    match mode {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    }
+}
+fn window_background(mode: &str, tray: bool) -> Option<Color> {
+    // The Mac tray's renderer paints the rounded panel over a transparent window.
+    if tray && cfg!(target_os = "macos") {
+        return None;
+    }
+    match mode {
+        "dark" if tray => Some(Color(20, 28, 25, 255)),
+        "dark" => Some(Color(13, 18, 16, 255)),
+        "light" if tray => Some(Color(247, 249, 246, 255)),
+        "light" => Some(Color(245, 247, 246, 255)),
+        _ => None,
+    }
+}
+fn apply_window_background(app: &tauri::AppHandle, effective_mode: &str) {
+    for (label, is_tray) in [("main", false), ("tray", true)] {
+        if let (Some(window), Some(color)) = (
+            app.get_webview_window(label),
+            window_background(effective_mode, is_tray),
+        ) {
+            let _ = window.set_background_color(Some(color));
+        }
+    }
+}
+fn apply_window_theme(app: &tauri::AppHandle, mode: &str) {
+    for label in ["main", "tray"] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.set_theme(native_theme(mode));
+        }
+    }
+    let effective_mode = if mode == "system" {
+        match app.get_webview_window("main").and_then(|w| w.theme().ok()) {
+            Some(Theme::Dark) => "dark",
+            _ => "light",
+        }
+    } else {
+        mode
+    };
+    apply_window_background(app, effective_mode);
+}
 
 fn verify(window: &tauri::WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|_| "Invalid renderer")?;
@@ -199,6 +249,20 @@ async fn usage_action(
     if action == "leaderboard" {
         return store.leaderboard(value).await;
     }
+    if action == "theme" {
+        if let Err(message) = store.set_theme(value) {
+            return Ok(json!({"ok":false,"message":message}));
+        }
+        let state = Arc::clone(store.inner());
+        let handle = app.clone();
+        // Read the committed theme on the UI thread so queued updates can't reapply an older mode.
+        app.run_on_main_thread(move || {
+            apply_window_theme(&handle, &state.current_theme());
+            state.emit(&handle);
+        })
+        .map_err(|_| "无法刷新窗口外观。")?;
+        return Ok(json!({"ok":true}));
+    }
     if action == "quit" {
         if app.state::<Arc<updater::Updates>>().installing() {
             return Err("正在安装更新，请稍候。".into());
@@ -302,7 +366,9 @@ fn main() {
             update_action
         ])
         .setup(|app| {
-            let main = WebviewWindowBuilder::new(
+            let state = Arc::new(store::Store::new(app.handle()).map_err(std::io::Error::other)?);
+            let initial_theme = state.current_theme();
+            let mut main_builder = WebviewWindowBuilder::new(
                 app,
                 "main",
                 WebviewUrl::App("renderer/index.html".into()),
@@ -310,10 +376,14 @@ fn main() {
             .title("AI Club Token 用量助手")
             .inner_size(1080.0, 860.0)
             .min_inner_size(820.0, 650.0)
+            .theme(native_theme(&initial_theme))
             .on_navigation(|u| local_url(u, "/renderer/index.html"))
-            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-            .build()?;
-            let tray = WebviewWindowBuilder::new(
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+            if let Some(bg) = window_background(&initial_theme, false) {
+                main_builder = main_builder.background_color(bg);
+            }
+            let main = main_builder.build()?;
+            let mut tray_builder = WebviewWindowBuilder::new(
                 app,
                 "tray",
                 WebviewUrl::App(TRAY_PATH.trim_start_matches('/').into()),
@@ -324,16 +394,22 @@ fn main() {
             .decorations(false)
             .resizable(false)
             .skip_taskbar(true)
-            .always_on_top(true);
+            .always_on_top(true)
+            .theme(native_theme(&initial_theme))
+            .on_navigation(|u| local_url(u, TRAY_PATH))
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
             #[cfg(target_os = "macos")]
-            let tray = tray
-                .transparent(true)
-                .accept_first_mouse(true)
-                .visible_on_all_workspaces(true);
-            let tray = tray
-                .on_navigation(|u| local_url(u, TRAY_PATH))
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-                .build()?;
+            {
+                tray_builder = tray_builder
+                    .transparent(true)
+                    .accept_first_mouse(true)
+                    .visible_on_all_workspaces(true);
+            }
+            if let Some(bg) = window_background(&initial_theme, true) {
+                tray_builder = tray_builder.background_color(bg);
+            }
+            let tray = tray_builder.build()?;
+            apply_window_theme(app.handle(), &initial_theme);
             let tray_copy = tray.clone();
             tray.on_window_event(move |event| {
                 if matches!(event, tauri::WindowEvent::Focused(false)) {
@@ -341,11 +417,23 @@ fn main() {
                 }
             });
             let main_copy = main.clone();
-            main.on_window_event(move |event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            let app_for_theme = app.handle().clone();
+            let state_for_theme = state.clone();
+            main.on_window_event(move |event| match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     let _ = main_copy.hide();
                 }
+                tauri::WindowEvent::ThemeChanged(theme) => {
+                    if state_for_theme.current_theme() == "system" {
+                        let effective = match theme {
+                            Theme::Dark => "dark",
+                            _ => "light",
+                        };
+                        apply_window_background(&app_for_theme, effective);
+                    }
+                }
+                _ => {}
             });
             let updates = Arc::new(updater::Updates::default());
             app.manage(updates.clone());
@@ -357,7 +445,6 @@ fn main() {
                     tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
                 }
             });
-            let state = Arc::new(store::Store::new(app.handle()).map_err(std::io::Error::other)?);
             app.manage(state.clone());
             let tray = tauri::tray::TrayIconBuilder::with_id("usage")
                 .icon(tauri::image::Image::from_bytes(include_bytes!(

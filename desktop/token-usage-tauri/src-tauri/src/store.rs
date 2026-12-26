@@ -43,6 +43,7 @@ struct CapabilityCache {
 pub struct Store {
     pub inner: Mutex<Data>,
     pub operation: tokio::sync::Mutex<()>,
+    settings_write: Mutex<()>,
     path: PathBuf,
     home: PathBuf,
     pub executable: PathBuf,
@@ -366,6 +367,7 @@ impl Store {
                 capabilities: None,
             }),
             operation: tokio::sync::Mutex::new(()),
+            settings_write: Mutex::new(()),
             path,
             home,
             executable,
@@ -393,7 +395,13 @@ impl Store {
         Ok(store)
     }
     pub fn save(&self) -> Result<(), String> {
-        let mut settings = self.inner.lock().unwrap().settings.clone();
+        // Take the snapshot while holding the same lock through the atomic replacement.
+        let _write = self.settings_write.lock().unwrap();
+        let settings = self.inner.lock().unwrap().settings.clone();
+        self.write_settings(settings)
+    }
+
+    fn write_settings(&self, mut settings: Settings) -> Result<(), String> {
         // Store hours at top-level settings.hours instead of inside snapshot so
         // older app versions (where Snapshot has deny_unknown_fields) can still
         // load settings.json without discarding the user's snapshot.
@@ -459,7 +467,7 @@ impl Store {
     pub fn state(&self, app: &AppHandle) -> Value {
         let d = self.inner.lock().unwrap();
         let s = &d.settings;
-        json!({"site":s.site,"linked":d.token.is_some(),"credentialPending":d.credential_pending,"nickname":s.nickname,"avatarUrl":model::safe_avatar_url(&s.avatar_url),"enabled":s.enabled,"busy":d.busy,"message":d.message,"uploadError":d.upload_error,"lastSyncedAt":s.last_synced_at,"summary":null,"snapshot":s.snapshot,"lastCollectedAt":s.last_collected_at,"pendingUpload":s.pending_upload,"sources":s.sources,"sourceStatus":s.source_status,"sourcesChanged":s.sources_changed,"detectedSources":d.detected,"stage":d.stage,"connection":d.pending.as_ref().map(|p|json!({"code":p.code,"expiresAt":p.expires_at})),"version":env!("CARGO_PKG_VERSION"),"packaged":true,"launchAtLogin":app.autolaunch().is_enabled().unwrap_or(false)})
+        json!({"site":s.site,"theme":s.theme,"linked":d.token.is_some(),"credentialPending":d.credential_pending,"nickname":s.nickname,"avatarUrl":model::safe_avatar_url(&s.avatar_url),"enabled":s.enabled,"busy":d.busy,"message":d.message,"uploadError":d.upload_error,"lastSyncedAt":s.last_synced_at,"summary":null,"snapshot":s.snapshot,"lastCollectedAt":s.last_collected_at,"pendingUpload":s.pending_upload,"sources":s.sources,"sourceStatus":s.source_status,"sourcesChanged":s.sources_changed,"detectedSources":d.detected,"stage":d.stage,"connection":d.pending.as_ref().map(|p|json!({"code":p.code,"expiresAt":p.expires_at})),"version":env!("CARGO_PKG_VERSION"),"packaged":true,"launchAtLogin":app.autolaunch().is_enabled().unwrap_or(false)})
     }
     pub fn emit(&self, app: &AppHandle) {
         let _ = app.emit("usage-changed", self.state(app));
@@ -1012,6 +1020,18 @@ impl Store {
         self.message("来源设置已保存，下次成功读取和同步后生效。");
         Ok(())
     }
+    pub fn set_theme(&self, value: Value) -> Result<(), String> {
+        let theme = model::validate_theme(value.as_str().ok_or("无效的外观主题设置。")?)?;
+        let _write = self.settings_write.lock().unwrap();
+        let mut settings = self.inner.lock().unwrap().settings.clone();
+        settings.theme = theme.clone();
+        self.write_settings(settings)?;
+        self.inner.lock().unwrap().settings.theme = theme;
+        Ok(())
+    }
+    pub fn current_theme(&self) -> String {
+        self.inner.lock().unwrap().settings.theme.clone()
+    }
     pub fn site(&self, value: Value) -> Result<(), String> {
         let site = model::validate_site(value.as_str().ok_or("无效社区地址。")?)?;
         {
@@ -1106,5 +1126,78 @@ mod windows_tests {
         entry.delete_credential().unwrap();
         assert_eq!(read.unwrap(), "test-only-not-a-real-token");
         assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    fn test_store(path: PathBuf) -> Store {
+        let client = reqwest::Client::new();
+        Store {
+            inner: Mutex::new(Data {
+                settings: Settings::default(),
+                token: None,
+                credential_pending: false,
+                pending: None,
+                busy: false,
+                stage: "idle".into(),
+                message: String::new(),
+                upload_error: None,
+                detected: Value::Null,
+                last_attempt: None,
+                last_profile_attempt: None,
+                capabilities: None,
+            }),
+            operation: tokio::sync::Mutex::new(()),
+            settings_write: Mutex::new(()),
+            path,
+            home: PathBuf::new(),
+            executable: PathBuf::new(),
+            fixture_home: None,
+            service: String::new(),
+            direct: client.clone(),
+            client,
+        }
+    }
+
+    #[test]
+    fn theme_save_failure_keeps_the_previous_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = test_store(path.clone());
+        store.set_theme(json!("light")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(store.set_theme(json!("dark")).is_err());
+        assert_eq!(store.current_theme(), "light");
+
+        std::fs::remove_dir(&path).unwrap();
+        store.save().unwrap();
+        let saved: Settings = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.theme, "light");
+    }
+
+    #[test]
+    fn theme_and_usage_saves_preserve_both_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = test_store(path.clone());
+        let start = std::sync::Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                store.set_theme(json!("dark")).unwrap();
+            });
+            start.wait();
+            store.inner.lock().unwrap().settings.pending_upload = true;
+            store.save().unwrap();
+        });
+        let saved: Settings = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.theme, "dark");
+        assert!(saved.pending_upload);
     }
 }
