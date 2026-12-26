@@ -43,11 +43,11 @@ for (const f of process.platform === "darwin"
   : [windows ? "tokscale.exe" : "tokscale"])
   await copyFile(join(native, f), resources + "/collector/" + f);
 if (!windows) await chmod(resources + "/collector/tokscale", 0o755);
-const license = await fetch(
-  "https://raw.githubusercontent.com/junhoyeo/tokscale/v4.23.1/LICENSE",
+// The bundled MIT license matches tokscale v4.23.1/LICENSE. Recheck on upgrades.
+await copyFile(
+  join(repo, "desktop/token-usage/renderer/icons/LICENSE-Tokscale"),
+  resources + "/collector/LICENSE",
 );
-if (!license.ok) throw new Error("Cannot read pinned collector license");
-await writeFile(resources + "/collector/LICENSE", await license.text());
 await cp(
   join(repo, "desktop/token-usage/renderer/icons"),
   join(dist, "renderer/icons"),
